@@ -2863,7 +2863,7 @@ async def record_stream(
                         ):
                             stream_name = stream_name.partition("_alt")[0]
 
-                        stream_env = streamlink_subprocess_env()
+                        stream_env: Optional[Dict[str, str]] = None
                         attempt_with_password = False
                         if platform_name == PLATFORM_TWITCASTING:
                             attempt_with_password = bool(
@@ -2874,6 +2874,7 @@ async def record_stream(
                                 )
                             )
                             if attempt_with_password:
+                                stream_env = streamlink_subprocess_env()
                                 stream_env["CHZZK_REKODA_TC_PASSWORD"] = (
                                     channel_password
                                 )
@@ -2931,9 +2932,14 @@ async def record_stream(
                                 "--ffmpeg-start-at-zero",
                             ]
 
-                        stream_process = await active_attempt.start_streamlink(
-                            streamlink_cmd, env=stream_env
-                        )
+                        if stream_env is not None:
+                            stream_process = await active_attempt.start_streamlink(
+                                streamlink_cmd, env=stream_env
+                            )
+                        else:
+                            stream_process = await active_attempt.start_streamlink(
+                                streamlink_cmd
+                            )
                         if stream_process.stdout is None:
                             raise RuntimeError("streamlink stdout pipe was not created")
 
@@ -3869,8 +3875,8 @@ async def manage_recording_tasks(resolver=None):
                                     new_quality_settings,
                                     new_record_previous_hour,
                                     native_live,
-                                    recording_split_mode=new_split_mode,
-                                    recording_split_size_mb=new_split_size_mb,
+                                    new_split_mode,
+                                    new_split_size_mb,
                                 )
                             )
                             active_tasks[task_key] = task

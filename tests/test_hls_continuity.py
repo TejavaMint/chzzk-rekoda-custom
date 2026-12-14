@@ -2088,6 +2088,7 @@ finally:
                     {}, None, 0, 1, Path(shutil.which("ffmpeg")), 2,
                     config["hevc_settings"], config["av1_settings"], "ts", 0,
                     config["h264_settings"], config["quality_settings"], True,
+                    auto_upscale=False,
                 ), timeout=25)
             report.finish(True)
             summary = summarize(report_path.read_text().splitlines())

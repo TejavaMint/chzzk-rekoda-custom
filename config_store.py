@@ -1,9 +1,10 @@
-"""Shared CLI/GUI configuration. Importing never reads or writes files."""
+"""Shared CLI configuration. Importing never reads or writes files."""
 
 import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 from copy import deepcopy
@@ -14,11 +15,21 @@ from i18n import DEFAULT_LANGUAGE, normalize_language, translate
 from i18n import format_split_interval as localized_split_interval
 from process_lock import FileLock
 from recording_options import (
+    ALLOWED_SPLIT_MODES,
+    DECIMAL_MB_BYTES,
+    DEFAULT_RECORDING_SPLIT_MINUTES,
+    DEFAULT_RECORDING_SPLIT_MODE,
+    DEFAULT_RECORDING_SPLIT_SIZE_MB,
     H264_DEFAULTS,
     H264_ENCODERS,
+    MAX_RECORDING_SPLIT_MINUTES,
+    MAX_RECORDING_SPLIT_SIZE_MB,
+    MIN_RECORDING_SPLIT_SIZE_MB,
     QUALITY_DEFAULTS,
     normalize_channel_options,
     normalize_quality,
+    normalize_split_mode,
+    normalize_split_size_mb,
 )
 
 
@@ -48,13 +59,17 @@ DEFAULT_OUTPUT_FORMAT = "ts"
 
 ALLOWED_OUTPUT_FORMATS = {"ts", "mkv", "webm"}
 
-DEFAULT_RECORDING_SPLIT_MINUTES = 0
+FIXED_OUTPUT_DIR = (
+    r"C:\liverecord" if sys.platform == "win32" else str(Path.home() / "liverecord")
+)
 
-MAX_RECORDING_SPLIT_MINUTES = 10080
+ALLOWED_PLATFORMS = {"chzzk", "twitcasting"}
 
 DEFAULT_DOH_URL = "https://dns.adguard-dns.com/dns-query"
 
 NAVER_LOGIN_URL = "https://nid.naver.com/nidlogin.login"
+
+TWITCASTING_LOGIN_URL = "https://twitcasting.tv/indexloginwindow.php"
 
 CHZZK_CHANNEL_SEARCH_URL = "https://api.chzzk.naver.com/service/v1/search/channels"
 
@@ -67,6 +82,8 @@ CHZZK_API_TIMEOUT_SECONDS = 10
 CHZZK_SEARCH_RESULT_LIMIT = 20
 
 AUTH_COOKIE_NAMES = ("NID_AUT", "NID_SES")
+
+TWITCASTING_COOKIE_NAMES = ("tc_id", "tc_ss")
 
 BROWSER_LOGIN_OPTIONS = {
     "1": ("chrome", "Chrome"),
@@ -84,15 +101,12 @@ default_config = {
     "timeout": DEFAULT_RESCAN_INTERVAL_SECONDS,
     "stream_segment_threads": 2,
     "output_format": DEFAULT_OUTPUT_FORMAT,
+    "recording_split_mode": DEFAULT_RECORDING_SPLIT_MODE,
     "recording_split_minutes": DEFAULT_RECORDING_SPLIT_MINUTES,
+    "recording_split_size_mb": DEFAULT_RECORDING_SPLIT_SIZE_MB,
     "record_previous_hour": False,
     "quality_settings": deepcopy(QUALITY_DEFAULTS),
     "h264_settings": deepcopy(H264_DEFAULTS),
-    "gui_settings": {
-        "close_to_tray": True,
-        "onboarding_completed": False,
-        "default_output_dir": "",
-    },
     "hevc_settings": {
         "enable": False,
         "encoder": "libx265",
@@ -109,6 +123,7 @@ default_config = {
     },
     "log_enabled": True,
     "cookies": {"NID_SES": "", "NID_AUT": ""},
+    "twitcasting_cookies": {"tc_id": "", "tc_ss": ""},
     "dns_settings": {
         "enable": False,
         "doh_url": DEFAULT_DOH_URL,
@@ -117,6 +132,29 @@ default_config = {
 }
 
 SAFE_CHANNEL_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+SAFE_TWITCASTING_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+TWITCASTING_RESERVED_PATHS = {
+    "indexnew.php",
+    "rankingindex.php",
+    "indexloginwindow.php",
+    "indexlicense.php",
+    "indexprivacy.php",
+    "indexhelplogo.php",
+    "indexattribution.php",
+    "indexapi.php",
+    "indexsupport.php",
+    "tcairindex.php",
+    "streamserver.php",
+    "search",
+    "movie",
+    "tv",
+    "broadcaster",
+    "category",
+    "live",
+    "help",
+}
 
 SAFE_FFMPEG_VALUE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 
@@ -299,6 +337,25 @@ def sanitize_cookie(value):
     return CONTROL_CHARS.sub("", str(value or "")).replace(";", "").strip()
 
 
+def sanitize_channel_password(value):
+    return CONTROL_CHARS.sub("", str(value or "")).strip()
+
+
+def is_valid_channel_id(platform, channel_id):
+    text = str(channel_id or "").strip()
+    if platform == "chzzk":
+        return bool(SAFE_CHANNEL_ID.fullmatch(text))
+    if platform == "twitcasting":
+        if not SAFE_TWITCASTING_ID.fullmatch(text):
+            return False
+        if text in {".", ".."} or text.startswith(".") or text.endswith("."):
+            return False
+        if text.lower() in TWITCASTING_RESERVED_PATHS:
+            return False
+        return True
+    return False
+
+
 def normalize_bitrate(value, default):
     text = str(value or default).strip()
     if not SAFE_BITRATE.fullmatch(text):
@@ -381,6 +438,18 @@ def format_split_interval(minutes, language=DEFAULT_LANGUAGE):
     return localized_split_interval(language, minutes)
 
 
+def format_split_size(size_mb, language=DEFAULT_LANGUAGE):
+    try:
+        from i18n import format_split_size as localized_split_size
+
+        return localized_split_size(language, size_mb)
+    except ImportError:
+        mb = int(size_mb)
+        if mb % 1000 == 0:
+            return f"{mb // 1000} GB ({mb:,} MB)"
+        return f"{mb:,} MB"
+
+
 def normalize_channel_identifier(
     value,
     fallback_index,
@@ -403,7 +472,11 @@ def normalize_channel_identifier(
 
 def normalize_config(config, notify=None):
     notify = notify or _ignore
+    raw_has_split_mode = (
+        isinstance(config, dict) and config.get("recording_split_mode") is not None
+    )
     config = deep_merge_defaults(config, default_config)
+    config.pop("gui_settings", None)
     config["language"] = normalize_language(config.get("language"))
     language = config["language"]
     config["timeout"] = clamp_int(
@@ -438,6 +511,15 @@ def normalize_config(config, notify=None):
         0,
         MAX_RECORDING_SPLIT_MINUTES,
     )
+    if not raw_has_split_mode and config["recording_split_minutes"] > 0:
+        config["recording_split_mode"] = "time"
+    else:
+        config["recording_split_mode"] = normalize_split_mode(
+            config.get("recording_split_mode"), DEFAULT_RECORDING_SPLIT_MODE
+        )
+    config["recording_split_size_mb"] = normalize_split_size_mb(
+        config.get("recording_split_size_mb"), DEFAULT_RECORDING_SPLIT_SIZE_MB
+    )
 
     raw_delays = config.get("delays", {})
     delays = (
@@ -464,8 +546,18 @@ def normalize_config(config, notify=None):
     for index, channel in enumerate(raw_channels, start=1):
         if not isinstance(channel, dict):
             continue
+        platform_name = str(channel.get("platform") or "chzzk").strip().lower()
+        if platform_name not in ALLOWED_PLATFORMS:
+            notify(
+                translate(
+                    language,
+                    "settings.invalid_channel_skipped",
+                    channel_id=str(channel.get("id", "")).strip(),
+                )
+            )
+            continue
         channel_id = str(channel.get("id", "")).strip()
-        if not SAFE_CHANNEL_ID.fullmatch(channel_id):
+        if not is_valid_channel_id(platform_name, channel_id):
             notify(
                 translate(
                     language,
@@ -474,7 +566,8 @@ def normalize_config(config, notify=None):
                 )
             )
             continue
-        if channel_id in seen_channel_ids:
+        dedup_key = (platform_name, channel_id)
+        if dedup_key in seen_channel_ids:
             notify(
                 translate(
                     language,
@@ -484,7 +577,7 @@ def normalize_config(config, notify=None):
             )
             continue
 
-        seen_channel_ids.add(channel_id)
+        seen_channel_ids.add(dedup_key)
         original_identifier = str(channel.get("identifier") or f"ch{index}").strip()
         identifier = normalize_channel_identifier(
             original_identifier,
@@ -493,11 +586,20 @@ def normalize_config(config, notify=None):
             reserved_identifiers,
         )
         used_identifiers.add(identifier)
+        channel["platform"] = platform_name
         channel["id"] = channel_id
         channel["name"] = CONTROL_CHARS.sub(
             "", str(channel.get("name") or channel_id)
         ).strip()
-        channel["output_dir"] = str(channel.get("output_dir") or ".").strip() or "."
+        raw_dir = str(channel.get("output_dir") or "").strip()
+        channel["output_dir"] = (
+            raw_dir if raw_dir and os.path.isabs(raw_dir) else FIXED_OUTPUT_DIR
+        )
+        channel["password"] = (
+            sanitize_channel_password(channel.get("password", ""))
+            if platform_name == "twitcasting"
+            else ""
+        )
         channel["identifier"] = identifier
         channel["active"] = "off" if channel.get("active") == "off" else "on"
         channels.append(normalize_channel_options(channel))
@@ -538,19 +640,6 @@ def normalize_config(config, notify=None):
         hevc["enable"] = av1["enable"] = False
     config["h264_settings"] = h264
     config["quality_settings"] = normalize_quality(config.get("quality_settings"))
-    gui = config.get("gui_settings")
-    config["gui_settings"] = {
-        **(gui if isinstance(gui, dict) else {}),
-        "close_to_tray": bool(gui.get("close_to_tray", True))
-        if isinstance(gui, dict)
-        else True,
-        "onboarding_completed": bool(gui.get("onboarding_completed", False))
-        if isinstance(gui, dict)
-        else False,
-        "default_output_dir": str(gui.get("default_output_dir") or "").strip()
-        if isinstance(gui, dict)
-        else "",
-    }
 
     cookies = config.get("cookies", {})
     if not isinstance(cookies, dict):
@@ -558,6 +647,13 @@ def normalize_config(config, notify=None):
     config["cookies"] = {
         "NID_SES": sanitize_cookie(cookies.get("NID_SES", "")),
         "NID_AUT": sanitize_cookie(cookies.get("NID_AUT", "")),
+    }
+    tc_cookies = config.get("twitcasting_cookies", {})
+    if not isinstance(tc_cookies, dict):
+        tc_cookies = {}
+    config["twitcasting_cookies"] = {
+        "tc_id": sanitize_cookie(tc_cookies.get("tc_id", "")),
+        "tc_ss": sanitize_cookie(tc_cookies.get("tc_ss", "")),
     }
     config["log_enabled"] = bool(config.get("log_enabled", True))
     config["dns_settings"] = normalize_dns_settings(config.get("dns_settings"))

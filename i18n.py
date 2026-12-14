@@ -668,6 +668,13 @@ def format_split_interval(language, minutes):
     return translate(language, "common.split_minutes", count=minutes)
 
 
+def format_split_size(language, size_mb):
+    mb = max(1, int(size_mb))
+    if mb >= 1000 and mb % 100 == 0:
+        return translate(language, "common.split_size_gb", gb=mb / 1000, mb=mb)
+    return translate(language, "common.split_size_mb", mb=mb)
+
+
 def language_options():
     return list(SUPPORTED_LANGUAGES.items())
 
@@ -1833,15 +1840,15 @@ _GUI_TEXT.update({
     "install_mode_prompt": ("번호 [기본값: 1]: ", "Number [default: 1]: ", "编号 [默认：1]：", "編號 [預設：1]：", "番号 [既定: 1]: "),
     "install_gui_ready": ("설치가 완료되었습니다. GUI를 엽니다. 처음 실행하면 설정 마법사가 표시됩니다.", "Installation complete. Opening the GUI; the setup wizard appears on first launch.", "安装完成。正在打开 GUI，首次启动将显示设置向导。", "安裝完成。正在開啟 GUI，首次啟動會顯示設定精靈。", "インストールが完了しました。GUI を開きます。初回は設定ウィザードが表示されます。"),
     "install_failed": ("설치를 완료하지 못했습니다: {error}", "Installation could not finish: {error}", "无法完成安装：{error}", "無法完成安裝：{error}", "インストールを完了できませんでした: {error}"),
-    "cli_main_menu": ("1. 채널 관리\n2. 녹화 · 화질\n3. 인코딩\n4. 네이버 로그인\n5. 네트워크\n6. 언어 · 로그\n0. 종료", "1. Channels\n2. Recording and quality\n3. Encoding\n4. NAVER login\n5. Network\n6. Language and logs\n0. Exit", "1. 频道管理\n2. 录制与画质\n3. 编码\n4. NAVER 登录\n5. 网络\n6. 语言与日志\n0. 退出", "1. 頻道管理\n2. 錄製與畫質\n3. 編碼\n4. NAVER 登入\n5. 網路\n6. 語言與記錄\n0. 結束", "1. チャンネル管理\n2. 録画・画質\n3. エンコード\n4. NAVER ログイン\n5. ネットワーク\n6. 言語・ログ\n0. 終了"),
-    "cli_channel_menu": ("1. 채널 추가\n2. 채널 삭제\n3. 녹화 사용 여부\n4. 채널별 분할 · 화질 · 최근 1시간\n0. 뒤로", "1. Add channel\n2. Remove channel\n3. Enable recording\n4. Channel split, quality and previous hour\n0. Back", "1. 添加频道\n2. 删除频道\n3. 启用录制\n4. 频道分割、画质与最近一小时\n0. 返回", "1. 新增頻道\n2. 刪除頻道\n3. 啟用錄製\n4. 頻道分割、畫質與最近一小時\n0. 返回", "1. チャンネル追加\n2. チャンネル削除\n3. 録画の有効化\n4. チャンネル別の分割・画質・直近1時間\n0. 戻る"),
-    "cli_recording_menu": ("1. 다운로드 스레드\n2. 방송 확인 간격\n3. 파일 형식\n4. 기본 분할 간격\n5. 기본 화질 · FPS\n0. 뒤로", "1. Download threads\n2. Broadcast check interval\n3. File format\n4. Default split interval\n5. Default quality and FPS\n0. Back", "1. 下载线程\n2. 直播检查间隔\n3. 文件格式\n4. 默认分割间隔\n5. 默认画质与 FPS\n0. 返回", "1. 下載執行緒\n2. 直播檢查間隔\n3. 檔案格式\n4. 預設分割間隔\n5. 預設畫質與 FPS\n0. 返回", "1. ダウンロードスレッド\n2. 配信確認間隔\n3. ファイル形式\n4. 既定の分割間隔\n5. 既定の画質・FPS\n0. 戻る"),
+    "cli_main_menu": ("1. 채널 관리\n2. 녹화 · 화질\n3. 인코딩\n4. 로그인 설정 (치지직 · 트위캐스)\n5. 네트워크\n6. 언어 · 로그\n0. 종료", "1. Channels\n2. Recording and quality\n3. Encoding\n4. Login (CHZZK / TwitCasting)\n5. Network\n6. Language and logs\n0. Exit", "1. 频道管理\n2. 录制与画质\n3. 编码\n4. 登录设置 (CHZZK / TwitCasting)\n5. 网络\n6. 语言与日志\n0. 退出", "1. 頻道管理\n2. 錄製與畫質\n3. 編碼\n4. 登入設定 (CHZZK / TwitCasting)\n5. 網路\n6. 語言與記錄\n0. 結束", "1. チャンネル管理\n2. 録画・画質\n3. エンコード\n4. ログイン設定 (CHZZK / TwitCasting)\n5. ネットワーク\n6. 言語・ログ\n0. 終了"),
+    "cli_channel_menu": ("1. 채널 추가\n2. 채널 삭제\n3. 녹화 사용 여부\n4. 채널별 분할 · 화질 · 최근 1시간\n5. 채널 비밀번호 변경/삭제 (트위캐스)\n0. 뒤로", "1. Add channel\n2. Remove channel\n3. Enable recording\n4. Channel split, quality and previous hour\n5. Edit/clear channel password (TwitCasting)\n0. Back", "1. 添加频道\n2. 删除频道\n3. 启用录制\n4. 频道分割、画质与最近一小时\n5. 修改/清除频道密码 (TwitCasting)\n0. 返回", "1. 新增頻道\n2. 刪除頻道\n3. 啟用錄製\n4. 頻道分割、畫質與最近一小時\n5. 變更/清除頻道密碼 (TwitCasting)\n0. 返回", "1. チャンネル追加\n2. チャンネル削除\n3. 録画の有効化\n4. チャンネル別の分割・画質・直近1時間\n5. チャンネルパスワード変更/削除 (TwitCasting)\n0. 戻る"),
+    "cli_recording_menu": ("1. 다운로드 스레드\n2. 방송 확인 간격\n3. 파일 형식\n4. 기본 분할 설정 (용량 · 시간)\n5. 기본 화질 · FPS\n0. 뒤로", "1. Download threads\n2. Broadcast check interval\n3. File format\n4. Default split settings (size / time)\n5. Default quality and FPS\n0. Back", "1. 下载线程\n2. 直播检查间隔\n3. 文件格式\n4. 默认分割设置 (大小 / 时间)\n5. 默认画质与 FPS\n0. 返回", "1. 下載執行緒\n2. 直播檢查間隔\n3. 檔案格式\n4. 預設分割設定 (容量 / 時間)\n5. 預設畫質與 FPS\n0. 返回", "1. ダウンロードスレッド\n2. 配信確認間隔\n3. ファイル形式\n4. 既定の分割設定 (容量 / 時間)\n5. 既定の画質・FPS\n0. 戻る"),
     "cli_encoding_menu": ("1. H.264\n2. HEVC (H.265)\n3. AV1\n0. 뒤로", "1. H.264\n2. HEVC (H.265)\n3. AV1\n0. Back", "1. H.264\n2. HEVC (H.265)\n3. AV1\n0. 返回", "1. H.264\n2. HEVC (H.265)\n3. AV1\n0. 返回", "1. H.264\n2. HEVC (H.265)\n3. AV1\n0. 戻る"),
     "cli_auth_menu": ("1. 브라우저로 로그인\n2. 쿠키 직접 입력\n3. 쿠키 삭제\n0. 뒤로", "1. Browser login\n2. Enter cookies\n3. Delete cookies\n0. Back", "1. 浏览器登录\n2. 输入 Cookie\n3. 删除 Cookie\n0. 返回", "1. 瀏覽器登入\n2. 輸入 Cookie\n3. 刪除 Cookie\n0. 返回", "1. ブラウザーでログイン\n2. Cookie を入力\n3. Cookie を削除\n0. 戻る"),
     "cli_browser_menu": ("1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. 뒤로", "1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. Back", "1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. 返回", "1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. 返回", "1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. 戻る"),
     "cli_network_menu": ("1. DNS-over-HTTPS 사용 여부\n2. DoH 주소 변경\n3. 기본 주소 복원\n0. 뒤로", "1. Toggle DNS-over-HTTPS\n2. Change DoH URL\n3. Restore default URL\n0. Back", "1. 启用 DNS-over-HTTPS\n2. 修改 DoH 地址\n3. 恢复默认地址\n0. 返回", "1. 啟用 DNS-over-HTTPS\n2. 變更 DoH 位址\n3. 還原預設位址\n0. 返回", "1. DNS-over-HTTPS の有効化\n2. DoH URL の変更\n3. 既定の URL に戻す\n0. 戻る"),
     "cli_app_menu": ("1. 언어 변경\n2. 파일 로그 사용 여부\n0. 뒤로", "1. Change language\n2. Toggle file logging\n0. Back", "1. 修改语言\n2. 文件日志开关\n0. 返回", "1. 變更語言\n2. 檔案記錄開關\n0. 返回", "1. 言語変更\n2. ファイルログの有効化\n0. 戻る"),
-    "cli_add_menu": ("1. 이름으로 검색\n2. 채널 ID 입력\n0. 뒤로", "1. Search by name\n2. Enter channel ID\n0. Back", "1. 按名称搜索\n2. 输入频道 ID\n0. 返回", "1. 以名稱搜尋\n2. 輸入頻道 ID\n0. 返回", "1. 名前で検索\n2. チャンネル ID を入力\n0. 戻る"),
+    "cli_add_menu": ("1. 링크/ID로 추가 (치지직 · 트위캐스 자동 판별)\n2. 치지직 채널 이름으로 검색\n0. 뒤로", "1. Add by link or ID (auto-detect CHZZK / TwitCasting)\n2. Search CHZZK by name\n0. Back", "1. 通过链接或 ID 添加（自动识别 CHZZK / TwitCasting）\n2. 按名称搜索 CHZZK 频道\n0. 返回", "1. 透過連結或 ID 新增（自動辨識 CHZZK / TwitCasting）\n2. 以名稱搜尋 CHZZK 頻道\n0. 返回", "1. リンク/ID で追加（CHZZK / TwitCasting 自動判別）\n2. CHZZK チャンネル名で検索\n0. 戻る"),
     "login_timeout": ("로그인 대기 시간이 지났습니다. 로그인 창을 다시 열어 진행하세요.", "The login wait timed out. Open the login window again to continue.", "登录等待已超时，请重新打开登录窗口。", "登入等待已逾時，請重新開啟登入視窗。", "ログインの待機時間を超えました。ログイン画面を開き直してください。"),
 })
 
@@ -2173,3 +2180,291 @@ _RECORDING_STOP_TEXT = {
 for _key, _texts in _RECORDING_STOP_TEXT.items():
     for _language, _text in zip(SUPPORTED_LANGUAGES, _texts, strict=True):
         TRANSLATIONS[_language]["record." + _key] = _text
+
+
+_CUSTOM_TEXT = {
+    "common.split_size_gb": (
+        "{gb:g} GB ({mb:,} MB, 십진수)",
+        "{gb:g} GB ({mb:,} MB, decimal)",
+        "{gb:g} GB ({mb:,} MB，十进制)",
+        "{gb:g} GB ({mb:,} MB，十進位)",
+        "{gb:g} GB ({mb:,} MB・10進)",
+    ),
+    "common.split_size_mb": (
+        "{mb:,} MB (십진수)",
+        "{mb:,} MB (decimal)",
+        "{mb:,} MB（十进制）",
+        "{mb:,} MB（十進位）",
+        "{mb:,} MB（10進）",
+    ),
+    "record.split_size_enabled": (
+        "{channel_name}: 용량 기준 분할 활성화 ({size}, Hard Cap)",
+        "{channel_name}: size splitting enabled ({size}, Hard Cap)",
+        "{channel_name}：已启用按大小分割（{size}，硬上限）",
+        "{channel_name}：已啟用依容量分割（{size}，硬上限）",
+        "{channel_name}: 容量分割を有効化（{size}・ハードキャップ）",
+    ),
+    "record.upscale_enabled": (
+        "{channel_name}: 저해상도 업스케일링 적용 ({src} → {dst})",
+        "{channel_name}: upscaling low-resolution video ({src} -> {dst})",
+        "{channel_name}：启用低分辨率放大（{src} -> {dst}）",
+        "{channel_name}：啟用低解析度放大（{src} -> {dst}）",
+        "{channel_name}: 低解像度アップスケーリングを適用（{src} -> {dst}）",
+    ),
+    "record.audio_still_image_enabled": (
+        "{channel_name}: 순수 오디오 방송 감지 — 640×360 정지화면을 포함해 저장합니다.",
+        "{channel_name}: audio-only stream detected — saving with 640x360 still frame.",
+        "{channel_name}：检测到纯音频直播 — 将附加 640x360 静态画面保存。",
+        "{channel_name}：偵測到純音訊直播 — 將附加 640x360 靜態畫面儲存。",
+        "{channel_name}: 音声のみの配信を検出 — 640x360 の静止画を含めて保存します。",
+    ),
+    "record.twitcasting_password_retry": (
+        "{channel_name}: 트위캐스 비밀번호로 재시도합니다.",
+        "{channel_name}: retrying TwitCasting stream with saved password.",
+        "{channel_name}：正在使用已保存的密码重试 TwitCasting。",
+        "{channel_name}：正在使用已儲存的密碼重試 TwitCasting。",
+        "{channel_name}: 保存されたパスワードで TwitCasting を再試行します。",
+    ),
+    "record.twitcasting_auth_failed": (
+        "{channel_name}: 트위캐스 비밀번호 불일치 또는 시청 권한이 없습니다.",
+        "{channel_name}: TwitCasting password mismatch or authorization required.",
+        "{channel_name}：TwitCasting 密码不匹配或无观看权限。",
+        "{channel_name}：TwitCasting 密碼不符或無觀看權限。",
+        "{channel_name}: TwitCasting のパスワード不一致または視聴権限がありません。",
+    ),
+    "settings.twitcasting_channel_not_found": (
+        "트위캐스 채널을 찾을 수 없습니다.",
+        "TwitCasting channel was not found.",
+        "未找到 TwitCasting 频道。",
+        "找不到 TwitCasting 頻道。",
+        "TwitCasting チャンネルが見つかりませんでした。",
+    ),
+    "settings.prompt_link_or_id": (
+        "치지직 또는 트위캐스 링크(또는 ID)를 입력하세요: ",
+        "Enter a CHZZK or TwitCasting URL (or ID): ",
+        "请输入 CHZZK 或 TwitCasting 链接（或 ID）：",
+        "請輸入 CHZZK 或 TwitCasting 連結（或 ID）：",
+        "CHZZK または TwitCasting のリンク（または ID）を入力してください: ",
+    ),
+    "settings.invalid_link_or_id": (
+        "올바른 치지직/트위캐스 링크 또는 채널 ID가 아닙니다.",
+        "Invalid CHZZK/TwitCasting link or channel ID.",
+        "无效的 CHZZK/TwitCasting 链接或频道 ID。",
+        "無效的 CHZZK/TwitCasting 連結或頻道 ID。",
+        "有効な CHZZK/TwitCasting のリンクまたはチャンネル ID ではありません。",
+    ),
+    "settings.prompt_twitcasting_password": (
+        "비밀번호 (비밀방용, 없으면 Enter): ",
+        "Stream password (optional, press Enter to skip): ",
+        "密码（私密直播用，留空直接按 Enter）：",
+        "密碼（私密直播用，留空直接按 Enter）：",
+        "合言葉（パスワード、なければ Enter）: ",
+    ),
+    "settings.channel_added_unified": (
+        "{tag} {name} 채널이 추가되었습니다. 저장 위치: {output_dir}",
+        "Added {tag} {name}. Output folder: {output_dir}",
+        "已添加频道 {tag} {name}。保存目录：{output_dir}",
+        "已新增頻道 {tag} {name}。儲存目錄：{output_dir}",
+        "{tag} {name} を追加しました。保存先: {output_dir}",
+    ),
+    "settings.cli_auth_platform_menu": (
+        "1. 치지직 (네이버) 로그인\n2. 트위캐스 로그인\n0. 뒤로",
+        "1. CHZZK (NAVER) login\n2. TwitCasting login\n0. Back",
+        "1. CHZZK (NAVER) 登录\n2. TwitCasting 登录\n0. 返回",
+        "1. CHZZK (NAVER) 登入\n2. TwitCasting 登入\n0. 返回",
+        "1. CHZZK (NAVER) ログイン\n2. TwitCasting ログイン\n0. 戻る",
+    ),
+    "settings.twitcasting_cookie_title": (
+        "트위캐스 로그인 쿠키 설정",
+        "TwitCasting login cookies",
+        "TwitCasting 登录 Cookie 设置",
+        "TwitCasting 登入 Cookie 設定",
+        "TwitCasting ログイン Cookie 設定",
+    ),
+    "settings.prompt_tc_id": (
+        "tc_id 쿠키 값을 입력하세요: ",
+        "Enter tc_id cookie value: ",
+        "请输入 tc_id Cookie 值：",
+        "請輸入 tc_id Cookie 值：",
+        "tc_id Cookie の値を入力してください: ",
+    ),
+    "settings.prompt_tc_ss": (
+        "tc_ss 쿠키 값을 입력하세요: ",
+        "Enter tc_ss cookie value: ",
+        "请输入 tc_ss Cookie 值：",
+        "請輸入 tc_ss Cookie 值：",
+        "tc_ss Cookie の値を入力してください: ",
+    ),
+    "settings.tc_cookies_saved": (
+        "트위캐스 쿠키가 저장되었습니다.",
+        "TwitCasting cookies saved.",
+        "TwitCasting Cookie 已保存。",
+        "TwitCasting Cookie 已儲存。",
+        "TwitCasting Cookie を保存しました。",
+    ),
+    "settings.tc_cookies_deleted": (
+        "트위캐스 쿠키가 삭제되었습니다.",
+        "TwitCasting cookies deleted.",
+        "TwitCasting Cookie 已删除。",
+        "TwitCasting Cookie 已刪除。",
+        "TwitCasting Cookie を削除しました。",
+    ),
+    "settings.current_split_size": (
+        "현재 분할 설정: 용량 기준 {size} (십진수 Hard Cap)",
+        "Current split setting: size {size} (decimal Hard Cap)",
+        "当前分割设置：按大小 {size}（十进制硬上限）",
+        "目前分割設定：依容量 {size}（十進位硬上限）",
+        "現在の分割設定: 容量 {size}（10進ハードキャップ）",
+    ),
+    "settings.current_split_off": (
+        "현재 분할 설정: 사용 안 함",
+        "Current split setting: disabled",
+        "当前分割设置：禁用",
+        "目前分割設定：停用",
+        "現在の分割設定: 無効",
+    ),
+    "settings.choose_split_mode": (
+        "분할 기준 선택 (택 1):",
+        "Choose split mode (pick one):",
+        "选择分割方式（单选）：",
+        "選擇分割方式（單選）：",
+        "分割方式を選択（1つ選択）:",
+    ),
+    "settings.split_mode_size": (
+        "1. 용량 기준 분할 (십진수 GB / MB, Hard Cap)",
+        "1. Split by size (decimal GB / MB, Hard Cap)",
+        "1. 按大小分割（十进制 GB / MB，硬上限）",
+        "1. 依容量分割（十進位 GB / MB，硬上限）",
+        "1. 容量で分割（10進 GB / MB・ハードキャップ）",
+    ),
+    "settings.split_mode_time": (
+        "2. 시간 기준 분할 (시간 / 분)",
+        "2. Split by time (hours / minutes)",
+        "2. 按时间分割（小时 / 分钟）",
+        "2. 依時間分割（小時 / 分鐘）",
+        "2. 時間で分割（時間 / 分）",
+    ),
+    "settings.split_mode_off": (
+        "3. 분할 사용 안 함",
+        "3. Disable splitting",
+        "3. 禁用分割",
+        "3. 停用分割",
+        "3. 分割を無効にする",
+    ),
+    "settings.choose_size_unit": (
+        "용량 입력 단위를 선택하세요:",
+        "Choose size input unit:",
+        "选择容量输入单位：",
+        "選擇容量輸入單位：",
+        "容量の入力単位を選択してください:",
+    ),
+    "settings.unit_gb": (
+        "1. GB 단위 입력 (십진수, 예: 10 또는 4.5)",
+        "1. Enter in GB (decimal, e.g. 10 or 4.5)",
+        "1. 以 GB 输入（十进制，例如 10 或 4.5）",
+        "1. 以 GB 輸入（十進位，例如 10 或 4.5）",
+        "1. GB 単位で入力（10進、例: 10 または 4.5）",
+    ),
+    "settings.unit_mb": (
+        "2. MB 단위 직접 입력 (십진수, 50 ~ 1,000,000)",
+        "2. Enter in MB (decimal, 50 - 1,000,000)",
+        "2. 以 MB 输入（十进制，50 - 1,000,000）",
+        "2. 以 MB 輸入（十進位，50 - 1,000,000）",
+        "2. MB 単位で入力（10進、50 ~ 1,000,000）",
+    ),
+    "settings.prompt_split_gb": (
+        "분할 용량(GB, 0.05 ~ 1000): ",
+        "Split size in GB (0.05 - 1000): ",
+        "分割大小（GB，0.05 - 1000）：",
+        "分割容量（GB，0.05 - 1000）：",
+        "分割容量 (GB、0.05 ~ 1000): ",
+    ),
+    "settings.prompt_split_mb": (
+        "분할 용량(MB, 50 ~ 1000000): ",
+        "Split size in MB (50 - 1000000): ",
+        "分割大小（MB，50 - 1000000）：",
+        "分割容量（MB，50 - 1000000）：",
+        "分割容量 (MB、50 ~ 1000000): ",
+    ),
+    "settings.invalid_split_size": (
+        "올바른 용량을 입력하세요 (50 MB ~ 1,000,000 MB / 0.05 GB ~ 1000 GB).",
+        "Enter a valid size between 50 MB and 1,000,000 MB (0.05 GB - 1000 GB).",
+        "请输入有效容量（50 MB ~ 1,000,000 MB / 0.05 GB ~ 1000 GB）。",
+        "請輸入有效容量（50 MB ~ 1,000,000 MB / 0.05 GB ~ 1000 GB）。",
+        "有効な容量を入力してください（50 MB ~ 1,000,000 MB / 0.05 GB ~ 1000 GB）。",
+    ),
+    "settings.split_size_changed": (
+        "용량 기준 분할이 {size} (십진수 Hard Cap)로 변경되었습니다.",
+        "Size splitting updated to {size} (decimal Hard Cap).",
+        "按大小分割已更改为 {size}（十进制硬上限）。",
+        "依容量分割已變更為 {size}（十進位硬上限）。",
+        "容量分割を {size}（10進ハードキャップ）に変更しました。",
+    ),
+    "settings.no_twitcasting_channels": (
+        "등록된 트위캐스 채널이 없습니다.",
+        "No TwitCasting channels are registered.",
+        "没有已注册的 TwitCasting 频道。",
+        "沒有已註冊的 TwitCasting 頻道。",
+        "登録されている TwitCasting チャンネルはありません。",
+    ),
+    "settings.password_set_marker": (
+        "[비밀번호 설정됨]",
+        "[password set]",
+        "[已设置密码]",
+        "[已設定密碼]",
+        "[パスワード設定済み]",
+    ),
+    "settings.password_unset_marker": (
+        "[비밀번호 없음]",
+        "[no password]",
+        "[无密码]",
+        "[無密碼]",
+        "[パスワードなし]",
+    ),
+    "settings.prompt_select_password_channel": (
+        "비밀번호를 변경할 채널 번호를 입력하세요 (0=뒤로): ",
+        "Select channel number to edit password (0=back): ",
+        "请输入要修改密码的频道编号（0=返回）：",
+        "請輸入要變更密碼的頻道編號（0=返回）：",
+        "パスワードを変更するチャンネル番号を入力 (0=戻る): ",
+    ),
+    "settings.prompt_new_channel_password": (
+        "새 비밀번호 입력 (삭제하려면 바로 Enter): ",
+        "Enter new password (press Enter to clear): ",
+        "输入新密码（留空按 Enter 清除）：",
+        "輸入新密碼（留空按 Enter 清除）：",
+        "新しいパスワードを入力（削除するにはそのまま Enter）: ",
+    ),
+    "settings.channel_password_saved": (
+        "{name} 채널의 비밀번호가 저장되었습니다.",
+        "Password saved for {name}.",
+        "已保存 {name} 的密码。",
+        "已儲存 {name} 的密碼。",
+        "{name} のパスワードを保存しました。",
+    ),
+    "settings.channel_password_cleared": (
+        "{name} 채널의 비밀번호가 삭제되었습니다.",
+        "Password cleared for {name}.",
+        "已清除 {name} 的密码。",
+        "已清除 {name} 的密碼。",
+        "{name} のパスワードを削除しました。",
+    ),
+    "settings.channel_split_prompt": (
+        "분할 방식 (-1=전체 설정, 0=분할 안 함, 1=용량 기준, 2=시간 기준): ",
+        "Split mode (-1=global, 0=off, 1=size, 2=time): ",
+        "分割方式（-1=全局，0=关闭，1=按大小，2=按时间）：",
+        "分割方式（-1=全域，0=關閉，1=依容量，2=依時間）：",
+        "分割方式 (-1=全体設定, 0=無効, 1=容量, 2=時間): ",
+    ),
+    "settings.channel_split_minutes_prompt": (
+        "시간 분할 간격(분, 1 ~ 10080): ",
+        "Time split interval in minutes (1 - 10080): ",
+        "时间分割间隔（分钟，1 - 10080）：",
+        "時間分割間隔（分鐘，1 - 10080）：",
+        "時間分割間隔（分、1 ~ 10080）: ",
+    ),
+}
+
+for _key, _texts in _CUSTOM_TEXT.items():
+    for _language, _text in zip(SUPPORTED_LANGUAGES, _texts, strict=True):
+        TRANSLATIONS[_language][_key] = _text

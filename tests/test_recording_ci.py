@@ -20,7 +20,7 @@ FIXTURE = r'''
 import argparse, json, os, subprocess, sys, time
 from pathlib import Path
 parser = argparse.ArgumentParser()
-parser.add_argument('--gui-events', action='store_true')
+parser.add_argument('--stdin-stop', action='store_true')
 parser.add_argument('--config', type=Path)
 parser.add_argument('--continuity-report', type=Path)
 args = parser.parse_args()

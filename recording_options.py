@@ -5,6 +5,14 @@ import re
 from copy import deepcopy
 
 DIRECT_QUALITIES = ("144p", "360p", "480p", "720p60", "1080p60")
+ALLOWED_SPLIT_MODES = {"off", "time", "size"}
+DEFAULT_RECORDING_SPLIT_MODE = "size"
+DEFAULT_RECORDING_SPLIT_MINUTES = 0
+MAX_RECORDING_SPLIT_MINUTES = 10080
+DEFAULT_RECORDING_SPLIT_SIZE_MB = 10000
+MIN_RECORDING_SPLIT_SIZE_MB = 50
+MAX_RECORDING_SPLIT_SIZE_MB = 1_000_000
+DECIMAL_MB_BYTES = 1_000_000
 QUALITY_DEFAULTS = {"mode": "best", "width": 0, "height": 1080, "fps": 0.0}
 H264_DEFAULTS = {
     "enable": False,
@@ -52,9 +60,67 @@ def effective_split(channel, global_minutes):
     if value is None:
         value = global_minutes
     try:
-        return max(0, min(10080, int(value)))
+        return max(0, min(MAX_RECORDING_SPLIT_MINUTES, int(value)))
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def normalize_split_mode(value, default=None):
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    return text if text in ALLOWED_SPLIT_MODES else default
+
+
+def normalize_split_size_mb(value, default=DEFAULT_RECORDING_SPLIT_SIZE_MB):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(MIN_RECORDING_SPLIT_SIZE_MB, min(MAX_RECORDING_SPLIT_SIZE_MB, parsed))
+
+
+def effective_split_settings(channel, config):
+    """Resolve exclusive split mode into (mode, split_seconds, split_size_bytes)."""
+    ch = channel or {}
+    cfg = config or {}
+    ch_mode = normalize_split_mode(ch.get("recording_split_mode"), None)
+    if ch_mode is None and ch.get("recording_split_minutes") is not None:
+        ch_minutes = effective_split(ch, 0)
+        ch_mode = "time" if ch_minutes > 0 else "off"
+
+    if ch_mode is not None:
+        mode = ch_mode
+    else:
+        mode = normalize_split_mode(
+            cfg.get("recording_split_mode"), DEFAULT_RECORDING_SPLIT_MODE
+        )
+
+    if mode == "off":
+        return "off", 0, 0
+
+    if mode == "time":
+        global_minutes = 0
+        try:
+            global_minutes = max(
+                0,
+                min(
+                    MAX_RECORDING_SPLIT_MINUTES,
+                    int(cfg.get("recording_split_minutes", 0)),
+                ),
+            )
+        except (TypeError, ValueError, OverflowError):
+            global_minutes = 0
+        minutes = effective_split(ch, global_minutes)
+        if minutes <= 0:
+            return "off", 0, 0
+        return "time", minutes * 60, 0
+
+    raw_size = ch.get("recording_split_size_mb")
+    if raw_size is None:
+        raw_size = cfg.get("recording_split_size_mb", DEFAULT_RECORDING_SPLIT_SIZE_MB)
+    size_mb = normalize_split_size_mb(raw_size, DEFAULT_RECORDING_SPLIT_SIZE_MB)
+    return "size", 0, size_mb * DECIMAL_MB_BYTES
 
 
 def normalize_previous_hour(value, default=False):
@@ -72,8 +138,22 @@ def normalize_channel_options(channel):
     channel["record_previous_hour"] = normalize_previous_hour(
         channel.get("record_previous_hour"), None
     )
+    raw_mode = channel.get("recording_split_mode")
+    if raw_mode is None:
+        if channel.get("recording_split_minutes") is not None:
+            minutes = effective_split(channel, 0)
+            channel["recording_split_minutes"] = minutes
+            channel["recording_split_mode"] = "time" if minutes > 0 else "off"
+        else:
+            channel["recording_split_mode"] = None
+    else:
+        channel["recording_split_mode"] = normalize_split_mode(raw_mode, None)
     if channel.get("recording_split_minutes") is not None:
         channel["recording_split_minutes"] = effective_split(channel, 0)
+    if channel.get("recording_split_size_mb") is not None:
+        channel["recording_split_size_mb"] = normalize_split_size_mb(
+            channel.get("recording_split_size_mb")
+        )
     if channel.get("quality_settings") is not None:
         channel["quality_settings"] = normalize_quality(channel["quality_settings"])
     return channel

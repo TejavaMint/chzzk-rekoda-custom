@@ -16,21 +16,52 @@ import time
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import aiofiles
 import aiohttp
 import orjson
 
-from config_store import normalize_h264_settings
+from config_store import (
+    FIXED_OUTPUT_DIR,
+    TWITCASTING_COOKIE_NAMES,
+    is_valid_channel_id,
+    normalize_h264_settings,
+    sanitize_channel_password,
+    sanitize_cookie,
+)
 from process_utils import console_python, hidden_process_kwargs, terminal_display_mode
 from encoding_h264 import build_h264_encoding_args, probe_h264_encoder
+from platforms import (
+    PLATFORM_CHZZK,
+    PLATFORM_TWITCASTING,
+    build_base_output_name,
+    channel_key,
+    channel_platform,
+    get_twitcasting_live_info,
+    twitcasting_http_header_args,
+)
 from recording_options import (
-    H264_ENCODERS, add_video_filters, effective_split,
+    DEFAULT_RECORDING_SPLIT_MODE,
+    DEFAULT_RECORDING_SPLIT_SIZE_MB,
+    H264_ENCODERS,
+    add_video_filters,
     effective_previous_hour,
-    normalize_channel_options, normalize_quality, quality_plan,
+    effective_split,
+    effective_split_settings,
+    normalize_channel_options,
+    normalize_quality,
+    normalize_split_mode,
+    normalize_split_size_mb,
+    quality_plan,
 )
 from recording_continuity import EVENT_PREFIX, RecordingContinuity, parse_event
+from size_splitter import MatroskaSegmentSplitter
+from stream_probe import (
+    StreamProbeResult,
+    decide_video_adaptation,
+    prefetch_and_probe,
+)
 from dns_over_https import install_doh_dns
 from i18n import (
     DEFAULT_LANGUAGE,
@@ -427,12 +458,13 @@ def sanitize_filename_component(value: Any, fallback: str = "untitled") -> str:
     return text
 
 
-def resolve_output_dir(value: Any) -> Path:
-    output_dir_text = str(value or ".").strip() or "."
-    output_dir = Path(output_dir_text).expanduser()
-    if not output_dir.is_absolute():
-        output_dir = BASE_DIR / output_dir
-    return output_dir
+def resolve_output_dir(value: Any = None) -> Path:
+    output_dir_text = str(value or "").strip()
+    if output_dir_text and output_dir_text != ".":
+        candidate = Path(output_dir_text).expanduser()
+        if candidate.is_absolute():
+            return candidate
+    return Path(FIXED_OUTPUT_DIR)
 
 
 def unique_path(path: Path) -> Path:
@@ -576,17 +608,19 @@ def normalize_channels(value: Any) -> List[Dict[str, Any]]:
             logger.warning(tr("record.skip_invalid_channel_entry", index=index))
             continue
 
+        platform_name = channel_platform(raw_channel)
         channel_id = str(raw_channel.get("id", "")).strip()
-        if not SAFE_CHANNEL_ID.fullmatch(channel_id):
+        if not is_valid_channel_id(platform_name, channel_id):
             logger.warning(tr("record.skip_invalid_channel_id", channel_id=channel_id))
             continue
 
-        if channel_id in seen_channel_ids:
+        dedup_key = (platform_name, channel_id)
+        if dedup_key in seen_channel_ids:
             logger.warning(
                 tr("settings.duplicate_channel_skipped", channel_id=channel_id)
             )
             continue
-        seen_channel_ids.add(channel_id)
+        seen_channel_ids.add(dedup_key)
 
         identifier = str(raw_channel.get("identifier") or f"ch{index}").strip()
         if (
@@ -604,14 +638,24 @@ def normalize_channels(value: Any) -> List[Dict[str, Any]]:
                 suffix += 1
         used_identifiers.add(identifier)
 
+        raw_dir = str(raw_channel.get("output_dir") or "").strip()
+        resolved_dir = (
+            raw_dir if raw_dir and os.path.isabs(raw_dir) else FIXED_OUTPUT_DIR
+        )
         normalized.append(
             normalize_channel_options({
                 **raw_channel,
+                "platform": platform_name,
                 "id": channel_id,
                 "name": sanitize_filename_component(
                     raw_channel.get("name"), fallback=channel_id
                 ),
-                "output_dir": str(raw_channel.get("output_dir") or "."),
+                "output_dir": resolved_dir,
+                "password": (
+                    sanitize_channel_password(raw_channel.get("password", ""))
+                    if platform_name == PLATFORM_TWITCASTING
+                    else ""
+                ),
                 "identifier": identifier,
                 "active": "off" if raw_channel.get("active") == "off" else "on",
             })
@@ -713,25 +757,57 @@ async def wait_for_task_completion(
         return False
 
 
+class PrefetchedStreamReader:
+    """Replay prefetched header bytes transparently before delegating to StreamReader."""
+
+    def __init__(self, initial_bytes: bytes, inner: asyncio.StreamReader) -> None:
+        self._buffer = memoryview(initial_bytes)
+        self._offset = 0
+        self._inner = inner
+
+    async def read(self, n: int = -1) -> bytes:
+        if self._offset < len(self._buffer):
+            if n is None or n < 0:
+                chunk = bytes(self._buffer[self._offset :])
+                self._offset = len(self._buffer)
+                return chunk
+            end = min(len(self._buffer), self._offset + n)
+            chunk = bytes(self._buffer[self._offset : end])
+            self._offset = end
+            return chunk
+        return await self._inner.read(n)
+
+
 class RecordingProcessSandbox:
-    def __init__(self, channel_name: str, channel_id: str) -> None:
+    def __init__(
+        self,
+        channel_name: str,
+        channel_id: str,
+        *,
+        use_stop_file: bool = True,
+    ) -> None:
         self.channel_name = channel_name
         self.channel_id = channel_id
+        self.use_stop_file = use_stop_file
         self.stream_process: Optional[asyncio.subprocess.Process] = None
         self.ffmpeg_process: Optional[asyncio.subprocess.Process] = None
+        self.splitter: Optional[MatroskaSegmentSplitter] = None
         self._tasks: List[asyncio.Task] = []
         self._cancel_on_cleanup: List[asyncio.Task] = []
         self.output_errors = set()
         self.stop_directory = None
         self.stop_file = None
-        try:
-            self.stop_directory = tempfile.TemporaryDirectory(prefix='chzzk-stop-')
-            self.stop_file = Path(self.stop_directory.name) / 'stop'
-        except OSError:
-            logger.warning(tr('record.stream_stop_request_failed', channel_name=channel_name))
+        if self.use_stop_file:
+            try:
+                self.stop_directory = tempfile.TemporaryDirectory(prefix='chzzk-stop-')
+                self.stop_file = Path(self.stop_directory.name) / 'stop'
+            except OSError:
+                logger.warning(tr('record.stream_stop_request_failed', channel_name=channel_name))
 
     def stop_arguments(self) -> List[str]:
-        return ['--chzzk-stop-file', str(self.stop_file)] if self.stop_file is not None else []
+        if not self.use_stop_file or self.stop_file is None:
+            return []
+        return ['--chzzk-stop-file', str(self.stop_file)]
 
     def record_output_error(self, category: str) -> None:
         if category in self.output_errors:
@@ -745,6 +821,13 @@ class RecordingProcessSandbox:
     async def stop_streamlink(self) -> None:
         process = self.stream_process
         if process is None or process.returncode is not None:
+            return
+        if not self.use_stop_file:
+            await terminate_process(
+                process,
+                f'streamlink [{self.channel_name}/{self.channel_id}]',
+                timeout=STREAMLINK_SHUTDOWN_TIMEOUT_SECONDS,
+            )
             return
         try:
             if self.stop_file is None:
@@ -762,22 +845,30 @@ class RecordingProcessSandbox:
                                 timeout=STREAMLINK_SHUTDOWN_TIMEOUT_SECONDS - STREAMLINK_COOPERATIVE_STOP_SECONDS)
 
     async def start_streamlink(
-        self, command: List[str]
+        self,
+        command: List[str],
+        *,
+        env: Optional[Dict[str, str]] = None,
     ) -> asyncio.subprocess.Process:
         self.stream_process = await create_isolated_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=streamlink_subprocess_env(),
+            env=env if env is not None else streamlink_subprocess_env(),
         )
         return self.stream_process
 
-    async def start_ffmpeg(self, command: List[str]) -> asyncio.subprocess.Process:
+    async def start_ffmpeg(
+        self,
+        command: List[str],
+        *,
+        stdout: int = asyncio.subprocess.DEVNULL,
+    ) -> asyncio.subprocess.Process:
         self.ffmpeg_process = await create_isolated_subprocess_exec(
             *command,
             stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
+            stdout=stdout,
             stderr=asyncio.subprocess.PIPE,
         )
         return self.ffmpeg_process
@@ -803,6 +894,10 @@ class RecordingProcessSandbox:
                 await terminate_process(
                     self.ffmpeg_process, f"ffmpeg [{self.channel_name}/{self.channel_id}]"
                 )
+        if self.splitter is not None:
+            with contextlib.suppress(Exception):
+                await self.splitter.terminate()
+            self.splitter = None
         for task in self._cancel_on_cleanup:
             if not task.done():
                 task.cancel()
@@ -879,6 +974,11 @@ async def read_log_stream(
                                        logger.warning if warning else logger.info)
                         log_message(tr(key, channel_name=channel_name, **fields))
                 continue
+            line_str = re.sub(
+                r"([?&]word=)[^&\s\"']+",
+                r"\1[REDACTED]",
+                line_str,
+            )
             line_str = re.sub(
                 r"https?://[^\s\"']+",
                 lambda match: "[URL " + (urlparse(match[0]).hostname or "") + "]",
@@ -977,9 +1077,17 @@ async def previous_hour_for_start(channel: Dict[str, Any], global_value: bool) -
     # A channel task can wait through several broadcasts. Read this preference
     # again at a new start, without restarting the recording already in progress.
     config = await load_config_async()
-    current = next((item for item in config.get("channels", [])
-                    if isinstance(item, dict)
-                    and str(item.get("id")) == str(channel.get("id"))), None)
+    target_platform = channel_platform(channel)
+    current = next(
+        (
+            item
+            for item in config.get("channels", [])
+            if isinstance(item, dict)
+            and channel_platform(item) == target_platform
+            and str(item.get("id")) == str(channel.get("id"))
+        ),
+        None,
+    )
     if current is None:
         return effective_previous_hour(channel, global_value)
     return effective_previous_hour(current, config.get("record_previous_hour"))
@@ -1099,6 +1207,28 @@ async def get_session_cookies() -> Dict[str, str]:
         "NID_AUT": sanitize_cookie_value(cookies.get("NID_AUT", "")),
         "NID_SES": sanitize_cookie_value(cookies.get("NID_SES", "")),
     }
+
+
+async def get_twitcasting_cookies() -> Dict[str, str]:
+    config = await load_config_async()
+    cookies = config.get("twitcasting_cookies", {})
+    if not isinstance(cookies, dict):
+        return {name: "" for name in TWITCASTING_COOKIE_NAMES}
+    return {
+        name: sanitize_cookie(cookies.get(name, ""))
+        for name in TWITCASTING_COOKIE_NAMES
+    }
+
+
+def ffprobe_executable(ffmpeg_path: Optional[Path]) -> Optional[Path]:
+    if ffmpeg_path is not None:
+        sibling = ffmpeg_path.with_name(
+            "ffprobe.exe" if os.name == "nt" else "ffprobe"
+        )
+        if sibling.is_file():
+            return sibling
+    found = shutil.which("ffprobe")
+    return Path(found) if found else None
 
 
 async def get_live_info(
@@ -1320,14 +1450,15 @@ def unique_recording_paths(
 
 def shorten_segment_template(base_name: str, extension: str) -> str:
     suffix = f"_%03d.{extension}"
+    part_reserve = len(".part".encode("utf-8"))
     filename = f"{base_name}{suffix}"
     filename_bytes = filename.encode("utf-8")
-    if len(filename_bytes) <= MAX_FILENAME_BYTES:
+    if len(filename_bytes) + part_reserve <= MAX_FILENAME_BYTES:
         return filename
 
     hash_value = hashlib.sha256(filename_bytes).hexdigest()[:MAX_HASH_LENGTH]
     max_name_length = MAX_FILENAME_BYTES - (
-        len(suffix.encode("utf-8")) + MAX_HASH_LENGTH + 1
+        len(suffix.encode("utf-8")) + part_reserve + MAX_HASH_LENGTH + 1
     )
     shortened_name_bytes = base_name.encode("utf-8")[:max_name_length]
     shortened_name = shortened_name_bytes.decode("utf-8", "ignore").strip(" .")
@@ -1346,7 +1477,8 @@ def shorten_segment_template(base_name: str, extension: str) -> str:
 
 def segment_template_regex(template_name: str) -> re.Pattern:
     prefix, _, suffix = template_name.rpartition("%03d")
-    pattern = re.escape(prefix) + r"(?P<index>\d+)" + re.escape(suffix)
+    part_suffix = "" if template_name.endswith(".part") else r"(?:\.part)?"
+    pattern = re.escape(prefix) + r"(?P<index>\d+)" + re.escape(suffix) + part_suffix
     return re.compile(f"^{pattern}$")
 
 
@@ -1374,24 +1506,37 @@ def segment_output_files(output_dir: Path, template_name: str) -> List[Path]:
 
 
 def unique_segment_template(
-    output_dir: Path, base_name: str, extension: str
+    output_dir: Path,
+    base_name: str,
+    extension: str,
+    *,
+    reserve_part: bool = False,
 ) -> Tuple[Path, str]:
     for index in range(1000):
         candidate_base = base_name if index == 0 else f"{base_name}_{index}"
         template_name = shorten_segment_template(candidate_base, extension)
-        first_segment = output_dir / segment_filename(template_name, 1)
+        first_name = segment_filename(template_name, 1)
+        first_segment = output_dir / first_name
+        first_part = output_dir / f"{first_name}.part"
+        if first_segment.exists() or first_part.exists():
+            continue
+        reserve_path = first_part if reserve_part else first_segment
         try:
-            with first_segment.open("xb"):
+            with reserve_path.open("xb"):
                 pass
         except FileExistsError:
             continue
 
         existing_segments = segment_output_files(output_dir, template_name)
-        if existing_segments != [first_segment]:
-            first_segment.unlink(missing_ok=True)
+        if existing_segments != [reserve_path]:
+            reserve_path.unlink(missing_ok=True)
             continue
         return output_dir / template_name, template_name
     raise FileExistsError(base_name)
+
+
+def build_stage1_matroska_output_args() -> List[str]:
+    return ["-progress", "pipe:2", "-f", "matroska", "-live", "1", "pipe:1"]
 
 
 def build_output_args(
@@ -2248,20 +2393,58 @@ async def record_stream(
     quality_settings: Optional[Dict[str, Any]] = None,
     record_previous_hour: bool = False,
     native_live: Optional[NativeLiveClient] = None,
+    recording_split_mode: Optional[str] = None,
+    recording_split_size_mb: Optional[int] = None,
+    auto_upscale: bool = True,
 ) -> None:
     live_info_reader = (get_live_info if native_live is None
                         else partial(get_live_info, native=native_live))
+    platform_name = channel_platform(channel)
     channel_name = channel.get("name", "Unknown")
     channel_id = str(channel.get("id", "Unknown"))
+    progress_key = channel_key(platform_name, channel_id)
+    channel_password = sanitize_channel_password(channel.get("password", ""))
     output_format = normalize_output_format(output_format)
-    recording_split_minutes = effective_split(channel, recording_split_minutes)
+
+    def _resolve_split_for_channel(
+        ch: Dict[str, Any],
+        raw_cfg: Dict[str, Any],
+        mode_hint: Optional[str],
+        minutes_hint: int,
+        size_mb_hint: Optional[int],
+    ) -> Tuple[str, int, int]:
+        if (
+            mode_hint is None
+            and ch.get("recording_split_mode") is None
+            and raw_cfg.get("recording_split_mode") is None
+        ):
+            mins = effective_split(ch, minutes_hint)
+            return ("time", mins * 60, 0) if mins > 0 else ("off", 0, 0)
+        effective_cfg = dict(raw_cfg)
+        if "recording_split_mode" not in effective_cfg:
+            effective_cfg["recording_split_mode"] = (
+                mode_hint if mode_hint is not None else DEFAULT_RECORDING_SPLIT_MODE
+            )
+        if "recording_split_minutes" not in effective_cfg:
+            effective_cfg["recording_split_minutes"] = minutes_hint
+        if "recording_split_size_mb" not in effective_cfg:
+            effective_cfg["recording_split_size_mb"] = (
+                size_mb_hint
+                if size_mb_hint is not None
+                else DEFAULT_RECORDING_SPLIT_SIZE_MB
+            )
+        return effective_split_settings(ch, effective_cfg)
+
+    split_mode, split_seconds, split_size_bytes = _resolve_split_for_channel(
+        channel, {}, recording_split_mode, recording_split_minutes, recording_split_size_mb
+    )
+    recording_split_minutes = split_seconds // 60 if split_seconds > 0 else 0
     continuity = RecordingContinuity()
     h264_settings = normalize_h264_settings(h264_settings)
     quality_settings = normalize_quality(channel.get("quality_settings") or quality_settings)
     if h264_settings["enable"]:
         hevc_settings = dict(hevc_settings, enable=False)
         av1_settings = dict(av1_settings, enable=False)
-    split_seconds = recording_split_minutes * 60
     logger.info(tr("record.attempting_channel", channel_name=channel_name))
     if delay > 0:
         try:
@@ -2287,82 +2470,230 @@ async def record_stream(
     consecutive_streamlink_failures = 0
     media_buffer_directory = None
     media_buffer_live_id = None
+    last_tc_live_id = None
+    rejected_auth_signature: Optional[Tuple[str, str, str]] = None
+    force_password_retry = False
 
     try:
         while not shutdown_event.is_set():
-            stream_url = f"https://chzzk.naver.com/live/{channel['id']}"
+            stream_url = (
+                f"https://twitcasting.tv/{quote(channel_id, safe=':')}"
+                if platform_name == PLATFORM_TWITCASTING
+                else f"https://chzzk.naver.com/live/{channel['id']}"
+            )
             if stream_url:
                 logger.debug(f"Found stream URL for channel: {channel_name}")
                 try:
+                    tc_cookies: Dict[str, str] = {}
+                    cookies: Dict[str, str] = {}
+                    plan: Optional[Dict[str, Any]] = None
+                    auth_sig: Optional[Tuple[str, str, str]] = None
                     while not shutdown_event.is_set():
+                        raw_config = await load_config_async()
                         latest = await load_settings()
                         current = next(
-                            (item for item in latest[2] if item["id"] == channel_id),
+                            (
+                                item
+                                for item in latest[2]
+                                if channel_platform(item) == platform_name
+                                and item["id"] == channel_id
+                            ),
                             None,
                         )
                         if current is not None:
                             if current.get("active") == "off":
                                 return
                             timeout = latest[0]
-                        cookies = await get_session_cookies()
-                        headers = get_auth_headers(cookies)
-                        status, live_info = await live_info_reader(
-                            channel, headers, cookies, session
-                        )
-                        if shutdown_event.is_set():
-                            break
-                        if status == "OPEN":
-                            # Keep the rendition and resume cursor stable during recovery.
-                            if (current is not None
-                                    and live_info.get("liveId") != continuity.live_id):
-                                (
-                                    timeout, stream_segment_threads, _, _,
-                                    hevc_settings, av1_settings, output_format,
-                                    recording_split_minutes, h264_settings,
-                                    quality_settings, record_previous_hour,
-                                ) = latest
-                                channel = current
-                                channel_name = channel["name"]
-                                recording_split_minutes = effective_split(
-                                    channel, recording_split_minutes
+                            if platform_name == PLATFORM_TWITCASTING:
+                                channel_password = sanitize_channel_password(
+                                    current.get("password", "")
                                 )
-                                split_seconds = recording_split_minutes * 60
-                                quality_settings = normalize_quality(
-                                    channel.get("quality_settings") or quality_settings
-                                )
-                            try:
-                                plan = await prepare_recording_quality(
-                                    stream_url, cookies, ffmpeg_path, quality_settings
-                                )
-                            except (ValueError, OSError, TimeoutError):
-                                if shutdown_event.is_set():
-                                    break
-                                # The broadcast may have ended between the live
-                                # check and Streamlink's separate quality lookup.
-                                status, live_info = await live_info_reader(
-                                    channel, headers, cookies, session
-                                )
-                                if shutdown_event.is_set():
-                                    break
-                                if status == "OPEN":
-                                    logger.warning(
-                                        "%s: %s", channel_name,
-                                        tr("gui.quality_unavailable"),
-                                    )
-                            else:
-                                if plan is None:
-                                    return
+
+                        if platform_name == PLATFORM_TWITCASTING:
+                            tc_cookies = await get_twitcasting_cookies()
+                            status, live_info = await get_twitcasting_live_info(
+                                channel, tc_cookies, session
+                            )
+                            if shutdown_event.is_set():
                                 break
-                        if status == "CLOSE":
-                            if media_buffer_directory is not None:
+                            if status == "OPEN":
+                                current_tc_live_id = str(live_info.get("liveId", ""))
+                                auth_sig = (
+                                    current_tc_live_id,
+                                    hashlib.sha256(
+                                        channel_password.encode("utf-8")
+                                    ).hexdigest(),
+                                    hashlib.sha256(
+                                        "|".join(
+                                            f"{k}={tc_cookies.get(k, '')}"
+                                            for k in TWITCASTING_COOKIE_NAMES
+                                        ).encode("utf-8")
+                                    ).hexdigest(),
+                                )
+                                if rejected_auth_signature == auth_sig:
+                                    wait_budget = min(max(timeout, 60), 120)
+                                    slept = 0
+                                    while (
+                                        slept < wait_budget
+                                        and not shutdown_event.is_set()
+                                    ):
+                                        try:
+                                            await asyncio.wait_for(
+                                                shutdown_event.wait(), timeout=5
+                                            )
+                                            break
+                                        except asyncio.TimeoutError:
+                                            slept += 5
+                                        fresh = await load_settings()
+                                        fresh_ch = next(
+                                            (
+                                                item
+                                                for item in fresh[2]
+                                                if channel_platform(item)
+                                                == PLATFORM_TWITCASTING
+                                                and item["id"] == channel_id
+                                            ),
+                                            None,
+                                        )
+                                        fresh_pw = (
+                                            sanitize_channel_password(
+                                                fresh_ch.get("password", "")
+                                            )
+                                            if fresh_ch is not None
+                                            else channel_password
+                                        )
+                                        fresh_tc = await get_twitcasting_cookies()
+                                        fresh_sig = (
+                                            current_tc_live_id,
+                                            hashlib.sha256(
+                                                fresh_pw.encode("utf-8")
+                                            ).hexdigest(),
+                                            hashlib.sha256(
+                                                "|".join(
+                                                    f"{k}={fresh_tc.get(k, '')}"
+                                                    for k in TWITCASTING_COOKIE_NAMES
+                                                ).encode("utf-8")
+                                            ).hexdigest(),
+                                        )
+                                        if fresh_sig != rejected_auth_signature:
+                                            rejected_auth_signature = None
+                                            break
+                                    continue
+                                if (
+                                    current is not None
+                                    and current_tc_live_id != last_tc_live_id
+                                ):
+                                    (
+                                        timeout,
+                                        stream_segment_threads,
+                                        _,
+                                        _,
+                                        hevc_settings,
+                                        av1_settings,
+                                        output_format,
+                                        recording_split_minutes,
+                                        h264_settings,
+                                        quality_settings,
+                                        record_previous_hour,
+                                    ) = latest
+                                    channel = current
+                                    channel_name = channel["name"]
+                                    channel_password = sanitize_channel_password(
+                                        channel.get("password", "")
+                                    )
+                                    split_mode, split_seconds, split_size_bytes = (
+                                        _resolve_split_for_channel(
+                                            channel,
+                                            raw_config,
+                                            recording_split_mode,
+                                            recording_split_minutes,
+                                            recording_split_size_mb,
+                                        )
+                                    )
+                                    recording_split_minutes = (
+                                        split_seconds // 60 if split_seconds > 0 else 0
+                                    )
+                                    quality_settings = normalize_quality(
+                                        channel.get("quality_settings")
+                                        or quality_settings
+                                    )
+                                last_tc_live_id = current_tc_live_id
+                                plan = {"stream": "best", "filters": []}
+                                break
+                            if status == "CLOSE":
+                                rejected_auth_signature = None
+                                force_password_retry = False
+                                runtime_av1_failures.clear()
+                                runtime_hevc_failures.clear()
+                                runtime_h264_failures.clear()
+                        else:
+                            cookies = await get_session_cookies()
+                            headers = get_auth_headers(cookies)
+                            status, live_info = await live_info_reader(
+                                channel, headers, cookies, session
+                            )
+                            if shutdown_event.is_set():
+                                break
+                            if status == "OPEN":
+                                # Keep the rendition and resume cursor stable during recovery.
+                                if (current is not None
+                                        and live_info.get("liveId") != continuity.live_id):
+                                    (
+                                        timeout, stream_segment_threads, _, _,
+                                        hevc_settings, av1_settings, output_format,
+                                        recording_split_minutes, h264_settings,
+                                        quality_settings, record_previous_hour,
+                                    ) = latest
+                                    channel = current
+                                    channel_name = channel["name"]
+                                    split_mode, split_seconds, split_size_bytes = (
+                                        _resolve_split_for_channel(
+                                            channel,
+                                            raw_config,
+                                            recording_split_mode,
+                                            recording_split_minutes,
+                                            recording_split_size_mb,
+                                        )
+                                    )
+                                    recording_split_minutes = (
+                                        split_seconds // 60 if split_seconds > 0 else 0
+                                    )
+                                    quality_settings = normalize_quality(
+                                        channel.get("quality_settings") or quality_settings
+                                    )
                                 try:
-                                    await asyncio.to_thread(media_buffer_directory.cleanup)
-                                except OSError:
-                                    logger.warning(tr('record.buffer_cleanup_failed', channel_name=channel_name))
-                                media_buffer_directory = None
-                            runtime_av1_failures.clear()
-                            runtime_hevc_failures.clear()
-                            runtime_h264_failures.clear()
+                                    plan = await prepare_recording_quality(
+                                        stream_url, cookies, ffmpeg_path, quality_settings
+                                    )
+                                except (ValueError, OSError, TimeoutError):
+                                    if shutdown_event.is_set():
+                                        break
+                                    # The broadcast may have ended between the live
+                                    # check and Streamlink's separate quality lookup.
+                                    status, live_info = await live_info_reader(
+                                        channel, headers, cookies, session
+                                    )
+                                    if shutdown_event.is_set():
+                                        break
+                                    if status == "OPEN":
+                                        logger.warning(
+                                            "%s: %s", channel_name,
+                                            tr("gui.quality_unavailable"),
+                                        )
+                                else:
+                                    if plan is None:
+                                        return
+                                    break
+                            if status == "CLOSE":
+                                if media_buffer_directory is not None:
+                                    try:
+                                        await asyncio.to_thread(media_buffer_directory.cleanup)
+                                    except OSError:
+                                        logger.warning(tr('record.buffer_cleanup_failed', channel_name=channel_name))
+                                    media_buffer_directory = None
+                                runtime_av1_failures.clear()
+                                runtime_hevc_failures.clear()
+                                runtime_h264_failures.clear()
 
                         if status != "OPEN":
                             logger.info(
@@ -2375,14 +2706,15 @@ async def record_stream(
                         except asyncio.TimeoutError:
                             continue
 
-                    if shutdown_event.is_set():
+                    if shutdown_event.is_set() or plan is None:
                         break
 
-                    continuity.begin(live_info.get("liveId"))
-                    if not continuity.initial_handled:
-                        record_previous_hour = await previous_hour_for_start(
-                            channel, record_previous_hour
-                        )
+                    if platform_name == PLATFORM_CHZZK:
+                        continuity.begin(live_info.get("liveId"))
+                        if not continuity.initial_handled:
+                            record_previous_hour = await previous_hour_for_start(
+                                channel, record_previous_hour
+                            )
 
                     active_av1_settings = (
                         await resolve_av1_settings_for_recording(
@@ -2432,10 +2764,9 @@ async def record_stream(
 
                     current_time = time.strftime("%Y-%m-%d %H:%M:%S")
                     original_live_title = str(live_info.get("liveTitle") or "")
-                    live_title = sanitize_filename_component(
-                        original_live_title, fallback="untitled"
+                    output_dir = resolve_output_dir(
+                        channel.get("output_dir", FIXED_OUTPUT_DIR)
                     )
-                    output_dir = resolve_output_dir(channel.get("output_dir", "."))
                     recording_format = output_format
                     if enable_h264 and recording_format == "webm":
                         recording_format = "mkv"
@@ -2445,47 +2776,65 @@ async def record_stream(
                             tr("record.av1_ts_fallback", channel_name=channel_name)
                         )
                         recording_format = "mkv"
-                    safe_current_time = current_time.replace(":", "_")
-                    base_output_name = (
-                        f"[{safe_current_time}] {channel_name} {live_title}"
+                    base_output_name = build_base_output_name(
+                        current_time,
+                        platform_name,
+                        channel_name,
+                        original_live_title,
+                        sanitize_filename_component,
                     )
                     output_dir.mkdir(parents=True, exist_ok=True)
                     current_live_id = live_info.get('liveId')
-                    if media_buffer_directory is not None and media_buffer_live_id != current_live_id:
-                        try:
-                            await asyncio.to_thread(media_buffer_directory.cleanup)
-                        except OSError:
-                            logger.warning(tr('record.buffer_cleanup_failed', channel_name=channel_name))
-                        media_buffer_directory = None
-                    if media_buffer_directory is None:
-                        try:
-                            media_buffer_directory = tempfile.TemporaryDirectory(
-                                prefix='.chzzk-buffer-', dir=output_dir)
-                            media_buffer_live_id = current_live_id
-                        except OSError:
-                            logger.warning(tr('record.buffer_unavailable', channel_name=channel_name))
+                    if platform_name == PLATFORM_CHZZK:
+                        if media_buffer_directory is not None and media_buffer_live_id != current_live_id:
+                            try:
+                                await asyncio.to_thread(media_buffer_directory.cleanup)
+                            except OSError:
+                                logger.warning(tr('record.buffer_cleanup_failed', channel_name=channel_name))
+                            media_buffer_directory = None
+                        if media_buffer_directory is None:
+                            try:
+                                media_buffer_directory = tempfile.TemporaryDirectory(
+                                    prefix='.chzzk-buffer-', dir=output_dir)
+                                media_buffer_live_id = current_live_id
+                            except OSError:
+                                logger.warning(tr('record.buffer_unavailable', channel_name=channel_name))
+                    is_split_active = split_seconds > 0 or split_size_bytes > 0
                     segment_output_template = None
                     reserved_output_path: Optional[Path] = None
-                    if split_seconds > 0:
+                    if is_split_active:
                         segment_output_path, segment_output_template = (
                             unique_segment_template(
                                 output_dir, base_output_name, recording_format
                             )
                         )
-                        reserved_output_path = output_dir / (
-                            segment_filename(segment_output_template, 1)
+                        first_seg = output_dir / segment_filename(
+                            segment_output_template, 1
                         )
+                        first_part = output_dir / f"{first_seg.name}.part"
+                        with contextlib.suppress(OSError):
+                            first_seg.replace(first_part)
+                        reserved_output_path = first_part
                         temp_output_path = None
                         final_output_path = None
-                        logger.info(
-                            tr(
-                                "record.split_enabled",
-                                channel_name=channel_name,
-                                interval=format_recording_split_interval(
-                                    recording_split_minutes
-                                ),
+                        if split_size_bytes > 0:
+                            logger.info(
+                                tr(
+                                    "record.split_size_enabled",
+                                    channel_name=channel_name,
+                                    size=f"{split_size_bytes // 1_000_000:,} MB",
+                                )
                             )
-                        )
+                        else:
+                            logger.info(
+                                tr(
+                                    "record.split_enabled",
+                                    channel_name=channel_name,
+                                    interval=format_recording_split_interval(
+                                        recording_split_minutes
+                                    ),
+                                )
+                            )
                     else:
                         temp_output_path, final_output_path = (
                             unique_recording_paths(
@@ -2496,51 +2845,201 @@ async def record_stream(
 
                     output_name = segment_output_template or temp_output_path.name
                     title_was_shortened = not output_name.startswith(base_output_name)
-                    active_attempt = RecordingProcessSandbox(channel_name, channel_id)
+                    active_attempt = RecordingProcessSandbox(
+                        channel_name,
+                        channel_id,
+                        use_stop_file=(platform_name == PLATFORM_CHZZK),
+                    )
                     streamlink_retry_delay: Optional[int] = None
                     attempt_started_at = time.monotonic()
                     try:
                         # On resume the plugin exposes the checkpoint's rendition
                         # under its base name even if the master changed order.
                         stream_name = plan["stream"]
-                        if continuity.resume and continuity.resume["rendition"] != "unknown":
+                        if (
+                            platform_name == PLATFORM_CHZZK
+                            and continuity.resume
+                            and continuity.resume["rendition"] != "unknown"
+                        ):
                             stream_name = stream_name.partition("_alt")[0]
-                        streamlink_cmd = [
-                            console_python(), "-m", "streamlink",
-                            "--stdout",
-                            stream_url,
-                            stream_name,
-                            *continuity.arguments(record_previous_hour),
-                            '--chzzk-buffer-dir',
-                            media_buffer_directory.name if media_buffer_directory is not None else '-',
-                            *active_attempt.stop_arguments(),
-                            "--stream-segment-attempts",
-                            str(STREAMLINK_SEGMENT_ATTEMPTS),
-                            "--stream-segment-timeout",
-                            str(STREAMLINK_SEGMENT_TIMEOUT_SECONDS),
-                            "--hls-playlist-reload-attempts",
-                            str(STREAMLINK_PLAYLIST_RELOAD_ATTEMPTS),
-                            "--stream-timeout",
-                            str(STREAMLINK_OUTPUT_TIMEOUT_SECONDS),
-                            "--plugin-dirs",
-                            str(PLUGIN_DIR_PATH),
-                            "--stream-segment-threads",
-                            str(min(10, stream_segment_threads)),
-                            *streamlink_http_header_args(cookies),
-                            "--ffmpeg-ffmpeg",
-                            str(ffmpeg_path),
-                            "--ffmpeg-copyts",
-                            "--ffmpeg-start-at-zero",
-                            # Keep segment streaming disabled so Streamlink can
-                            # retry a timed-out download before forwarding any
-                            # partial HLS data to ffmpeg.
-                        ]
+
+                        stream_env = streamlink_subprocess_env()
+                        attempt_with_password = False
+                        if platform_name == PLATFORM_TWITCASTING:
+                            attempt_with_password = bool(
+                                channel_password
+                                and (
+                                    live_info.get("passwordRequired")
+                                    or force_password_retry
+                                )
+                            )
+                            if attempt_with_password:
+                                stream_env["CHZZK_REKODA_TC_PASSWORD"] = (
+                                    channel_password
+                                )
+                            streamlink_cmd = [
+                                console_python(),
+                                "-m",
+                                "streamlink",
+                                "--stdout",
+                                stream_url,
+                                stream_name,
+                                "--stream-segment-attempts",
+                                str(STREAMLINK_SEGMENT_ATTEMPTS),
+                                "--stream-segment-timeout",
+                                str(STREAMLINK_SEGMENT_TIMEOUT_SECONDS),
+                                "--hls-playlist-reload-attempts",
+                                str(STREAMLINK_PLAYLIST_RELOAD_ATTEMPTS),
+                                "--stream-timeout",
+                                str(STREAMLINK_OUTPUT_TIMEOUT_SECONDS),
+                                "--plugin-dirs",
+                                str(PLUGIN_DIR_PATH),
+                                "--stream-segment-threads",
+                                str(min(10, stream_segment_threads)),
+                                *twitcasting_http_header_args(channel_id, tc_cookies),
+                                "--ffmpeg-ffmpeg",
+                                str(ffmpeg_path),
+                                "--ffmpeg-copyts",
+                                "--ffmpeg-start-at-zero",
+                            ]
+                        else:
+                            streamlink_cmd = [
+                                console_python(), "-m", "streamlink",
+                                "--stdout",
+                                stream_url,
+                                stream_name,
+                                *continuity.arguments(record_previous_hour),
+                                '--chzzk-buffer-dir',
+                                media_buffer_directory.name if media_buffer_directory is not None else '-',
+                                *active_attempt.stop_arguments(),
+                                "--stream-segment-attempts",
+                                str(STREAMLINK_SEGMENT_ATTEMPTS),
+                                "--stream-segment-timeout",
+                                str(STREAMLINK_SEGMENT_TIMEOUT_SECONDS),
+                                "--hls-playlist-reload-attempts",
+                                str(STREAMLINK_PLAYLIST_RELOAD_ATTEMPTS),
+                                "--stream-timeout",
+                                str(STREAMLINK_OUTPUT_TIMEOUT_SECONDS),
+                                "--plugin-dirs",
+                                str(PLUGIN_DIR_PATH),
+                                "--stream-segment-threads",
+                                str(min(10, stream_segment_threads)),
+                                *streamlink_http_header_args(cookies),
+                                "--ffmpeg-ffmpeg",
+                                str(ffmpeg_path),
+                                "--ffmpeg-copyts",
+                                "--ffmpeg-start-at-zero",
+                            ]
 
                         stream_process = await active_attempt.start_streamlink(
-                            streamlink_cmd
+                            streamlink_cmd, env=stream_env
                         )
                         if stream_process.stdout is None:
                             raise RuntimeError("streamlink stdout pipe was not created")
+
+                        stream_stderr_task = active_attempt.create_task(
+                            read_log_stream(
+                                stream_process.stderr,
+                                "streamlink",
+                                progress_key,
+                                continuity if platform_name == PLATFORM_CHZZK else None,
+                                channel_name,
+                            )
+                        )
+
+                        prefetched = b""
+                        probe = StreamProbeResult(
+                            known=False, has_video=True, width=0, height=0
+                        )
+                        if auto_upscale:
+                            probe_task = active_attempt.create_task(
+                                prefetch_and_probe(
+                                    stream_process.stdout,
+                                    ffprobe_executable(ffmpeg_path),
+                                ),
+                                cancel_on_cleanup=True,
+                            )
+                            probe_shutdown_task = active_attempt.create_task(
+                                shutdown_event.wait(), cancel_on_cleanup=True
+                            )
+                            probe_done, _ = await asyncio.wait(
+                                [probe_task, probe_shutdown_task],
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if shutdown_event.is_set() or probe_task not in probe_done:
+                                probe_task.cancel()
+                                await asyncio.gather(probe_task, return_exceptions=True)
+                                await active_attempt.stop_streamlink()
+                                await drain_task(stream_stderr_task)
+                                break
+                            probe_shutdown_task.cancel()
+                            prefetched, probe = probe_task.result()
+
+                            if (
+                                not prefetched
+                                and platform_name == PLATFORM_TWITCASTING
+                            ):
+                                await active_attempt.stop_streamlink()
+                                await drain_task(stream_stderr_task)
+                                if channel_password and not attempt_with_password:
+                                    force_password_retry = True
+                                    logger.info(
+                                        tr(
+                                            "record.twitcasting_password_retry",
+                                            channel_name=channel_name,
+                                        )
+                                    )
+                                    continue
+                                force_password_retry = False
+                                rejected_auth_signature = auth_sig
+                                logger.warning(
+                                    tr(
+                                        "record.twitcasting_auth_failed",
+                                        channel_name=channel_name,
+                                    )
+                                )
+                                break
+
+                        force_password_retry = False
+                        explicit_video_encoding = bool(
+                            enable_av1
+                            or enable_hevc
+                            or enable_h264
+                            or recording_format == "webm"
+                        )
+                        adaptation = (
+                            decide_video_adaptation(
+                                probe, recording_format, explicit_video_encoding
+                            )
+                            if auto_upscale
+                            else decide_video_adaptation(
+                                StreamProbeResult(known=False, has_video=True),
+                                recording_format,
+                                explicit_video_encoding,
+                            )
+                        )
+                        if adaptation.mode == "upscale":
+                            logger.info(
+                                tr(
+                                    "record.upscale_enabled",
+                                    channel_name=channel_name,
+                                    src=f"{probe.width}x{probe.height}",
+                                    dst=f"{adaptation.target_width}x{adaptation.target_height}",
+                                )
+                            )
+                        elif adaptation.mode == "audio_still_image":
+                            logger.info(
+                                tr(
+                                    "record.audio_still_image_enabled",
+                                    channel_name=channel_name,
+                                )
+                            )
+
+                        stream_reader = (
+                            PrefetchedStreamReader(prefetched, stream_process.stdout)
+                            if prefetched
+                            else stream_process.stdout
+                        )
 
                         # Start ffmpeg process
                         base_input_args = []
@@ -2548,10 +3047,14 @@ async def record_stream(
 
                         # Handle VAAPI initialization before input
                         if (
-                            enable_hevc
-                            and recording_format != "webm"
-                            and encoder == "hevc_vaapi"
-                        ) or (enable_av1 and av1_encoder == "av1_vaapi") or (enable_h264 and encoder == "h264_vaapi"):
+                            (
+                                enable_hevc
+                                and recording_format != "webm"
+                                and encoder == "hevc_vaapi"
+                            )
+                            or (enable_av1 and av1_encoder == "av1_vaapi")
+                            or (enable_h264 and encoder == "h264_vaapi")
+                        ) and adaptation.override_encoding_args is None:
                             # Attempt to use the default render device
                             base_input_args = [
                                 str(ffmpeg_path),
@@ -2563,7 +3066,9 @@ async def record_stream(
                                 "+genpts+discardcorrupt",
                                 "-i",
                                 "pipe:0",
+                                *adaptation.extra_input_args,
                                 "-y",
+                                *adaptation.map_args,
                             ]
                         else:
                             base_input_args = [
@@ -2572,17 +3077,28 @@ async def record_stream(
                                 "+genpts+discardcorrupt",
                                 "-i",
                                 "pipe:0",
+                                *adaptation.extra_input_args,
                                 "-y",
+                                *adaptation.map_args,
                             ]
 
-                        metadata_args = [
-                            "-map_metadata:s:a",
-                            "0:s:a",
-                            "-map_metadata:s:v",
-                            "0:s:v",
-                        ]
+                        metadata_args = (
+                            ["-map_metadata:s:a", "0:s:a"]
+                            if (probe.known and not probe.has_video)
+                            else [
+                                "-map_metadata:s:a",
+                                "0:s:a",
+                                "-map_metadata:s:v",
+                                "0:s:v",
+                            ]
+                        )
 
-                        if enable_av1:
+                        if adaptation.override_encoding_args is not None:
+                            encoding_args = [
+                                *adaptation.override_encoding_args,
+                                *metadata_args,
+                            ]
+                        elif enable_av1:
                             encoding_args = build_av1_encoding_args(
                                 active_av1_settings, recording_format
                             )
@@ -2619,7 +3135,7 @@ async def record_stream(
                             bufsize = calculate_bufsize(max_bitrate)
 
                             common_hevc_args = [*metadata_args]
-                            if recording_format == "ts":
+                            if recording_format == "ts" and not is_split_active:
                                 common_hevc_args.extend(
                                     [
                                         "-bsf:v",
@@ -2785,22 +3301,33 @@ async def record_stream(
                             # MPEG-TS selects the Annex B filter for the copied codec.
                             encoding_args = ["-c", "copy", *metadata_args]
 
-                        encoding_args = add_video_filters(encoding_args, plan["filters"])
-                        output_path = (
-                            segment_output_path
-                            if split_seconds > 0
-                            else temp_output_path
+                        encoding_args = add_video_filters(
+                            encoding_args, [*plan["filters"], *adaptation.filters]
                         )
-                        if output_path is None:
-                            raise RuntimeError("recording output path was not created")
-                        output_args = build_output_args(
-                            recording_format, output_path, split_seconds
-                        )
+                        if is_split_active:
+                            output_args = build_stage1_matroska_output_args()
+                        else:
+                            if temp_output_path is None:
+                                raise RuntimeError("recording output path was not created")
+                            output_args = build_output_args(
+                                recording_format, temp_output_path, 0
+                            )
 
                         ffmpeg_cmd = base_input_args + encoding_args + output_args
 
-                        ffmpeg_process = await active_attempt.start_ffmpeg(ffmpeg_cmd)
-                        if ffmpeg_process.stdin is None or ffmpeg_process.stderr is None:
+                        ffmpeg_process = await active_attempt.start_ffmpeg(
+                            ffmpeg_cmd,
+                            stdout=(
+                                asyncio.subprocess.PIPE
+                                if is_split_active
+                                else asyncio.subprocess.DEVNULL
+                            ),
+                        )
+                        if (
+                            ffmpeg_process.stdin is None
+                            or ffmpeg_process.stderr is None
+                            or (is_split_active and ffmpeg_process.stdout is None)
+                        ):
                             raise RuntimeError("ffmpeg pipes were not created")
 
                         if not recording_started:
@@ -2812,7 +3339,7 @@ async def record_stream(
 
                         # Initialize channel progress data
                         async with channel_progress_lock:
-                            channel_progress[channel_id] = {
+                            channel_progress[progress_key] = {
                                 "channel_name": channel_name,
                                 "bitrate": "N/A",
                                 "download_speed": "N/A",
@@ -2826,17 +3353,82 @@ async def record_stream(
                                 "title": original_live_title,
                             }
 
+                        splitter_task: Optional[asyncio.Task] = None
+                        if is_split_active and segment_output_template:
+                            async def _on_seg_saved(seg_path: Path) -> None:
+                                try:
+                                    if title_was_shortened:
+                                        await asyncio.to_thread(
+                                            save_original_title,
+                                            seg_path,
+                                            original_live_title,
+                                        )
+                                except (OSError, UnicodeError) as error:
+                                    logger.warning(
+                                        tr("gui.title_save_failed", error=error)
+                                    )
+                                logger.info(tr("record.segment_saved", path=seg_path))
+
+                            async def _on_seg_incomplete(
+                                seg_path: Path, code: int
+                            ) -> None:
+                                try:
+                                    if title_was_shortened and seg_path.exists() and seg_path.stat().st_size:
+                                        await asyncio.to_thread(
+                                            save_original_title,
+                                            seg_path,
+                                            original_live_title,
+                                        )
+                                except (OSError, UnicodeError) as error:
+                                    logger.warning(
+                                        tr("gui.title_save_failed", error=error)
+                                    )
+                                logger.warning(
+                                    tr(
+                                        "record.incomplete_file_left",
+                                        path=seg_path,
+                                        returncode=code,
+                                    )
+                                )
+
+                            async def _on_seg_empty(seg_path: Path) -> None:
+                                logger.warning(
+                                    tr(
+                                        "record.empty_segment_discarded",
+                                        channel_name=channel_name,
+                                        path=seg_path,
+                                    )
+                                )
+
+                            splitter = MatroskaSegmentSplitter(
+                                ffmpeg_path=ffmpeg_path,
+                                recording_format=recording_format,
+                                output_dir=output_dir,
+                                segment_template=segment_output_template,
+                                split_size_bytes=split_size_bytes,
+                                split_seconds=split_seconds,
+                                is_hevc=bool(
+                                    enable_hevc
+                                    and adaptation.override_encoding_args is None
+                                ),
+                                finalize_timeout=FFMPEG_FINALIZE_TIMEOUT_SECONDS,
+                                on_segment_saved=_on_seg_saved,
+                                on_segment_incomplete=_on_seg_incomplete,
+                                on_segment_empty=_on_seg_empty,
+                            )
+                            active_attempt.splitter = splitter
+                            assert ffmpeg_process.stdout is not None
+                            splitter_task = active_attempt.create_task(
+                                splitter.run(ffmpeg_process.stdout)
+                            )
+
                         pipe_task = active_attempt.create_task(
                             pipe_stream_to_stdin(
-                                stream_process.stdout, ffmpeg_process.stdin, channel_name
+                                stream_reader, ffmpeg_process.stdin, channel_name
                             )
                         )
-                        stream_stderr_task = active_attempt.create_task(
-                            read_log_stream(stream_process.stderr, "streamlink", channel_id,
-                                            continuity, channel_name)
-                        )
                         ffmpeg_stderr_task = active_attempt.create_task(
-                            read_stream(ffmpeg_process.stderr, channel_id, "stderr",
+                            read_stream(ffmpeg_process.stderr, progress_key, "stderr",
                                         active_attempt.record_output_error)
                         )
                         ffmpeg_wait_task = active_attempt.create_task(ffmpeg_process.wait())
@@ -2909,6 +3501,19 @@ async def record_stream(
                         await drain_task(pipe_task)
                         await drain_task(stream_stderr_task)
                         await drain_task(ffmpeg_stderr_task)
+                        splitter_result = None
+                        if splitter_task is not None:
+                            await drain_task(
+                                splitter_task,
+                                timeout=FFMPEG_FINALIZE_TIMEOUT_SECONDS + 10,
+                            )
+                            if (
+                                splitter_task.done()
+                                and not splitter_task.cancelled()
+                                and splitter_task.exception() is None
+                            ):
+                                splitter_result = splitter_task.result()
+                            active_attempt.splitter = None
                         ffmpeg_diagnostics = ""
                         if (
                             ffmpeg_stderr_task.done()
@@ -2990,45 +3595,42 @@ async def record_stream(
                             logger.info(tr("record.recording_stopped", channel_name=channel_name))
                             recording_started = False
 
-                        if split_seconds > 0 and segment_output_template:
+                        if is_split_active and segment_output_template:
                             segment_paths = segment_output_files(
                                 output_dir, segment_output_template
                             )
-                            saved_segments = []
+                            retained_segments = []
                             for segment_path in segment_paths:
-                                if segment_path.stat().st_size == 0:
+                                try:
+                                    size = segment_path.stat().st_size
+                                except OSError:
+                                    continue
+                                if size == 0:
                                     segment_path.unlink(missing_ok=True)
-                                    logger.warning(
-                                        tr(
-                                            "record.empty_segment_discarded",
-                                            channel_name=channel_name,
-                                            path=segment_path,
-                                        )
-                                    )
                                 else:
-                                    saved_segments.append(segment_path)
+                                    retained_segments.append(segment_path)
 
-                            if not saved_segments:
+                            if not retained_segments:
                                 logger.warning(
                                     tr("record.no_segments", channel_name=channel_name)
                                 )
-                            elif ffmpeg_returncode != 0:
+                            elif ffmpeg_returncode != 0 or (
+                                splitter_result is not None and splitter_result.had_error
+                            ):
+                                code = (
+                                    splitter_result.last_returncode
+                                    if (
+                                        splitter_result is not None
+                                        and splitter_result.last_returncode
+                                    )
+                                    else ffmpeg_returncode
+                                )
                                 logger.warning(
                                     tr(
                                         "record.split_left_incomplete",
                                         output_dir=output_dir,
-                                        returncode=ffmpeg_returncode,
+                                        returncode=code,
                                     )
-                                )
-
-                            for segment_path in saved_segments:
-                                try:
-                                    if title_was_shortened:
-                                        await asyncio.to_thread(save_original_title, segment_path, original_live_title)
-                                except (OSError, UnicodeError) as error:
-                                    logger.warning(tr("gui.title_save_failed", error=error))
-                                logger.info(
-                                    tr("record.segment_saved", path=segment_path)
                                 )
 
                         # Atomically rename the temporary file to final output
@@ -3064,7 +3666,7 @@ async def record_stream(
 
                         # Remove progress data
                         async with channel_progress_lock:
-                            channel_progress.pop(channel_id, None)
+                            channel_progress.pop(progress_key, None)
 
                         if stop_after_attempt:
                             break
@@ -3157,7 +3759,7 @@ async def record_stream(
             )
         # Remove progress data
         async with channel_progress_lock:
-            channel_progress.pop(channel_id, None)
+            channel_progress.pop(progress_key, None)
 
 
 async def manage_recording_tasks(resolver=None):
@@ -3186,6 +3788,11 @@ async def manage_recording_tasks(resolver=None):
                 logger.info(tr("record.native_active"))
         try:
             while not shutdown_event.is_set():
+                raw_config = await load_config_async()
+                new_split_size_mb = normalize_split_size_mb(
+                    raw_config.get("recording_split_size_mb"),
+                    DEFAULT_RECORDING_SPLIT_SIZE_MB,
+                )
                 (
                     new_timeout,
                     new_stream_segment_threads,
@@ -3199,37 +3806,51 @@ async def manage_recording_tasks(resolver=None):
                     new_quality_settings,
                     new_record_previous_hour,
                 ) = await load_settings()
+                if (
+                    raw_config.get("recording_split_mode") is None
+                    and new_recording_split_minutes > 0
+                ):
+                    new_split_mode = "time"
+                else:
+                    new_split_mode = normalize_split_mode(
+                        raw_config.get("recording_split_mode"),
+                        DEFAULT_RECORDING_SPLIT_MODE,
+                    )
                 active_channels = 0
                 stopping_tasks: List[asyncio.Task] = []
 
-                for channel_id, task in list(active_tasks.items()):
+                for task_key, task in list(active_tasks.items()):
                     if task.done():
-                        active_tasks.pop(channel_id)
+                        active_tasks.pop(task_key)
                         await asyncio.gather(task, return_exceptions=True)
 
-                current_channel_ids = {
-                    str(channel.get("id")) for channel in new_channels
+                current_channel_keys = {
+                    channel_key(channel_platform(channel), str(channel.get("id")))
+                    for channel in new_channels
+                    if channel.get("id")
                 }
 
                 # Cancel tasks for removed or deactivated channels
-                for channel_id in list(active_tasks.keys()):
-                    if channel_id not in current_channel_ids:
-                        task = active_tasks.pop(channel_id)
+                for task_key in list(active_tasks.keys()):
+                    if task_key not in current_channel_keys:
+                        task = active_tasks.pop(task_key)
                         task.cancel()
                         stopping_tasks.append(task)
                         logger.info(
-                            tr("record.cancelled_deactivated_id", channel_id=channel_id)
+                            tr("record.cancelled_deactivated_id", channel_id=task_key)
                         )
                         # Remove progress data
                         async with channel_progress_lock:
-                            channel_progress.pop(channel_id, None)
+                            channel_progress.pop(task_key, None)
 
                 for channel in new_channels:
                     channel_id = str(channel.get("id"))
                     if not channel_id:
                         logger.warning(tr("record.channel_id_missing"))
                         continue
-                    if channel_id not in active_tasks:
+                    platform_name = channel_platform(channel)
+                    task_key = channel_key(platform_name, channel_id)
+                    if task_key not in active_tasks:
                         if channel.get("active", "on") == "on":
                             task = asyncio.create_task(
                                 record_stream(
@@ -3248,16 +3869,18 @@ async def manage_recording_tasks(resolver=None):
                                     new_quality_settings,
                                     new_record_previous_hour,
                                     native_live,
+                                    recording_split_mode=new_split_mode,
+                                    recording_split_size_mb=new_split_size_mb,
                                 )
                             )
-                            active_tasks[channel_id] = task
+                            active_tasks[task_key] = task
                             active_channels += 1
                             logger.info(
                                 tr("record.started_new_active_channel", channel_name=channel.get("name", tr("common.unknown")))
                             )
                     else:
                         if channel.get("active", "on") == "off":
-                            task = active_tasks.pop(channel_id)
+                            task = active_tasks.pop(task_key)
                             task.cancel()
                             stopping_tasks.append(task)
                             logger.info(
@@ -3265,7 +3888,7 @@ async def manage_recording_tasks(resolver=None):
                             )
                             # Remove progress data
                             async with channel_progress_lock:
-                                channel_progress.pop(channel_id, None)
+                                channel_progress.pop(task_key, None)
                         else:
                             active_channels += 1
 
@@ -3409,10 +4032,10 @@ async def display_progress(stop_event: asyncio.Event):
         console.print(Text(message))
 
 
-async def main(gui_events: bool = False) -> int:
+async def main(stdin_stop: bool = False) -> int:
     setup_logger()
     resolver = install_internal_dns_resolver()
-    if not gui_events:
+    if not stdin_stop:
         print(tr("record.startup_banner"))
     # Register signal handlers for graceful shutdown
     loop = asyncio.get_running_loop()
@@ -3424,14 +4047,22 @@ async def main(gui_events: bool = False) -> int:
         # We'll handle KeyboardInterrupt exception instead.
         pass
 
-    display_stop_event = asyncio.Event()
-    if gui_events:
-        from recorder_bridge import JsonBridge
+    if stdin_stop:
+        import threading
 
-        bridge = JsonBridge(sys.modules[__name__], loop)
-        display_task = asyncio.create_task(bridge.display(display_stop_event))
-    else:
-        display_task = asyncio.create_task(display_progress(display_stop_event))
+        def _watch_stdin_stop() -> None:
+            try:
+                while sys.stdin.readline():
+                    pass
+            except OSError:
+                pass
+            finally:
+                loop.call_soon_threadsafe(handle_shutdown)
+
+        threading.Thread(target=_watch_stdin_stop, daemon=True).start()
+
+    display_stop_event = asyncio.Event()
+    display_task = asyncio.create_task(display_progress(display_stop_event))
     exit_code = 0
 
     try:
@@ -3463,7 +4094,7 @@ def run():
 
     global CONFIG_FILE_PATH, LOG_FILE_PATH, console, continuity_report
     parser = argparse.ArgumentParser()
-    parser.add_argument("--gui-events", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--stdin-stop", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--config", type=Path, default=CONFIG_FILE_PATH)
     parser.add_argument("--continuity-report", type=Path, help=tr("record.continuity_report_help"))
     args = parser.parse_args()
@@ -3477,13 +4108,7 @@ def run():
     try:
         lock.__enter__()
     except OSError:
-        message = tr("gui.recorder_busy")
-        if args.gui_events:
-            from recorder_bridge import write_event
-
-            write_event({"version": 1, "event": "error", "message": message})
-        else:
-            print(message, file=sys.stderr)
+        print(tr("gui.recorder_busy"), file=sys.stderr)
         return 1
     result = 1
     try:
@@ -3500,7 +4125,7 @@ def run():
                 return 1
         with terminal_display_mode() as vt_enabled:
             console = Console(legacy_windows=False if vt_enabled else None)
-            result = asyncio.run(main(args.gui_events))
+            result = asyncio.run(main(args.stdin_stop))
     finally:
         if continuity_report is not None:
             continuity_report.finish(result == 0)

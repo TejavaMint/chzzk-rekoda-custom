@@ -1,0 +1,146 @@
+"""Tests for customized CLI workflows: unified folder, link auto-detect, passwords, and configurable decimal size splits."""
+
+import sys
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+
+import settings
+from config_store import FIXED_OUTPUT_DIR, ConfigStore, default_config
+
+
+class CustomCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config_path = Path(self.tmp.name) / "config.json"
+        self.store = ConfigStore(self.config_path)
+        settings._store = self.store
+        settings.config = deepcopy(default_config)
+        self.test_output_dir = str(Path(self.tmp.name) / "liverecord")
+        self.dir_patch = patch.object(settings, "FIXED_OUTPUT_DIR", self.test_output_dir)
+        self.dir_patch.start()
+        self.addCleanup(self.dir_patch.stop)
+
+    def test_fixed_output_dir_matches_platform(self):
+        if sys.platform == "win32":
+            self.assertEqual(FIXED_OUTPUT_DIR, r"C:\liverecord")
+        else:
+            self.assertTrue(FIXED_OUTPUT_DIR.endswith("liverecord"))
+
+    def test_add_selected_channel_skips_path_and_confirm_prompts_and_handles_password(self):
+        # TwitCasting: asks ONLY for optional password; Enter skips it, saves to FIXED_OUTPUT_DIR
+        with patch("builtins.input", return_value=""), patch("builtins.print"):
+            settings.add_selected_channel(
+                {"platform": "twitcasting", "id": "c:mamucho", "name": "まむちょ"}
+            )
+        # CHZZK: asks NO prompts at all
+        with patch("builtins.input", side_effect=AssertionError("unexpected prompt")), patch(
+            "builtins.print"
+        ):
+            settings.add_selected_channel(
+                {"platform": "chzzk", "id": "a" * 32, "name": "치직이"}
+            )
+
+        loaded = self.store.load()
+        self.assertEqual(len(loaded["channels"]), 2)
+        tc, chzzk = loaded["channels"]
+        self.assertEqual(tc["platform"], "twitcasting")
+        self.assertEqual(tc["output_dir"], self.test_output_dir)
+        self.assertEqual(tc["password"], "")
+        self.assertEqual(chzzk["platform"], "chzzk")
+        self.assertEqual(chzzk["output_dir"], self.test_output_dir)
+        self.assertTrue(Path(self.test_output_dir).is_dir())
+
+    def test_add_twitcasting_with_password_and_edit_or_clear_password(self):
+        with patch("builtins.input", return_value="secret123"), patch("builtins.print"):
+            settings.add_selected_channel(
+                {"platform": "twitcasting", "id": "c:priv", "name": "SecretUser"}
+            )
+        self.assertEqual(settings.config["channels"][0]["password"], "secret123")
+
+        # Update password
+        with patch("builtins.input", side_effect=["1", "newpass456"]), patch(
+            "builtins.print"
+        ):
+            settings.edit_channel_password()
+        self.assertEqual(self.store.load()["channels"][0]["password"], "newpass456")
+
+        # Clear password by pressing Enter
+        with patch("builtins.input", side_effect=["1", ""]), patch("builtins.print"):
+            settings.edit_channel_password()
+        self.assertEqual(self.store.load()["channels"][0]["password"], "")
+
+    def test_configurable_decimal_size_split_gb_and_mb_and_mode_switching(self):
+        # 1. Global recording menu: decimal GB input 4.5 -> 4500 MB
+        with patch(
+            "builtins.input", side_effect=["4", "1", "1", "4.5", "0"]
+        ), patch("builtins.print"):
+            settings.edit_recording()
+        loaded = self.store.load()
+        self.assertEqual(loaded["recording_split_mode"], "size")
+        self.assertEqual(loaded["recording_split_size_mb"], 4500)
+
+        # 2. Global recording menu: MB input 8500 -> 8500 MB
+        with patch(
+            "builtins.input", side_effect=["4", "1", "2", "8500", "0"]
+        ), patch("builtins.print"):
+            settings.edit_recording()
+        loaded = self.store.load()
+        self.assertEqual(loaded["recording_split_size_mb"], 8500)
+
+        # 3. Out-of-range MB input (< 50) must be rejected without changing stored value
+        with patch(
+            "builtins.input", side_effect=["4", "1", "2", "10", "0"]
+        ), patch("builtins.print"):
+            settings.edit_recording()
+        self.assertEqual(self.store.load()["recording_split_size_mb"], 8500)
+
+        # 4. Switch global split to time (90 minutes) then off
+        with patch(
+            "builtins.input", side_effect=["4", "2", "2", "90", "0"]
+        ), patch("builtins.print"):
+            settings.edit_recording()
+        loaded = self.store.load()
+        self.assertEqual(loaded["recording_split_mode"], "time")
+        self.assertEqual(loaded["recording_split_minutes"], 90)
+
+        with patch("builtins.input", side_effect=["4", "3", "0"]), patch(
+            "builtins.print"
+        ):
+            settings.edit_recording()
+        self.assertEqual(self.store.load()["recording_split_mode"], "off")
+
+    def test_per_channel_split_override_with_gb_input(self):
+        with patch("builtins.input", return_value=""), patch("builtins.print"):
+            settings.add_selected_channel(
+                {"platform": "twitcasting", "id": "c:test", "name": "TestTC"}
+            )
+        # Channel 1, split=1 (size), unit=1 (GB), value=12 -> 12000 MB, quality=1 (inherit)
+        # Notice TwitCasting skips previous_hour prompt automatically!
+        with patch(
+            "builtins.input", side_effect=["1", "1", "1", "12", "1"]
+        ), patch("builtins.print"):
+            settings.edit_channel_recording()
+        ch = self.store.load()["channels"][0]
+        self.assertEqual(ch["recording_split_mode"], "size")
+        self.assertEqual(ch["recording_split_size_mb"], 12000)
+
+    def test_dual_platform_auth_cookies_isolated(self):
+        # 2 = TwitCasting auth, 2 = manual input, tc_id, tc_ss, 0 = back, 0 = exit auth
+        with patch(
+            "builtins.input",
+            side_effect=["2", "2", "my_tc_id", "my_tc_ss", "0", "0"],
+        ), patch("builtins.print"):
+            settings.edit_auth()
+        loaded = self.store.load()
+        self.assertEqual(
+            loaded["twitcasting_cookies"], {"tc_id": "my_tc_id", "tc_ss": "my_tc_ss"}
+        )
+        self.assertEqual(loaded["cookies"], {"NID_SES": "", "NID_AUT": ""})
+
+
+if __name__ == "__main__":
+    unittest.main()

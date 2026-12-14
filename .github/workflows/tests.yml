@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes ffmpeg
-          uv sync --locked
+          uv sync
 
       - name: Build and test optional Rust helper
         if: matrix.native
@@ -60,7 +60,7 @@ jobs:
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
 
       - name: Install dependencies
-        run: uv sync --locked
+        run: uv sync
 
       - name: Install Rust stable
         run: rustup toolchain install stable --profile minimal --no-self-update

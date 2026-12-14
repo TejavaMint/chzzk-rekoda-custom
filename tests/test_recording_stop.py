@@ -375,7 +375,7 @@ class RealStopTests(unittest.IsolatedAsyncioTestCase):
                     dict(id='test', name='fixture', output_dir=directory, active='on'), {}, None,
                     0, 1, Path(shutil.which('ffmpeg')), 2, config['hevc_settings'],
                     config['av1_settings'], output_format, 0, config['h264_settings'],
-                    config['quality_settings'], True))
+                    config['quality_settings'], True, auto_upscale=False))
                 try:
                     async with asyncio.timeout(10):
                         while not marker.exists():

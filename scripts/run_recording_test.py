@@ -244,7 +244,7 @@ def monitor_recording(duration_seconds, stall_seconds, output_dir, config_path,
             "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
         }
         process = subprocess.Popen(
-            [sys.executable, str(PROJECT_DIR / "chzzk_record.py"), "--gui-events",
+            [sys.executable, str(PROJECT_DIR / "chzzk_record.py"), "--stdin-stop",
              "--config", str(config_path), "--continuity-report", str(report)],
             cwd=PROJECT_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kwargs,
         )

@@ -8,7 +8,26 @@ import threading
 import time
 from urllib.parse import urlparse
 
-from config_store import AUTH_COOKIE_NAMES, NAVER_LOGIN_URL, sanitize_cookie
+from config_store import (
+    AUTH_COOKIE_NAMES,
+    NAVER_LOGIN_URL,
+    TWITCASTING_COOKIE_NAMES,
+    TWITCASTING_LOGIN_URL,
+    sanitize_cookie,
+)
+
+PLATFORM_AUTH_SPECS = {
+    "chzzk": {
+        "login_url": NAVER_LOGIN_URL,
+        "domains": ("naver.com",),
+        "cookie_names": AUTH_COOKIE_NAMES,
+    },
+    "twitcasting": {
+        "login_url": TWITCASTING_LOGIN_URL,
+        "domains": ("twitcasting.tv",),
+        "cookie_names": TWITCASTING_COOKIE_NAMES,
+    },
+}
 
 
 class LoginFailure(Exception):
@@ -30,21 +49,34 @@ def failure_reason(error):
     }.get(type(error).__name__, "login_failed")
 
 
-def naver_cookies(cookies):
+def _domain_matches(domain, allowed_domains):
+    cleaned = str(domain or "").lstrip(".").lower()
+    return any(
+        cleaned == root or cleaned.endswith("." + root) for root in allowed_domains
+    )
+
+
+def platform_cookies(cookies, platform="chzzk"):
+    spec = PLATFORM_AUTH_SPECS.get(platform, PLATFORM_AUTH_SPECS["chzzk"])
     result = {}
     for cookie in cookies:
-        domain = str(cookie.get("domain", "")).lstrip(".").lower()
-        if domain != "naver.com" and not domain.endswith(".naver.com"):
+        if not _domain_matches(cookie.get("domain", ""), spec["domains"]):
             continue
         name = cookie.get("name")
-        if name in AUTH_COOKIE_NAMES and cookie.get("value"):
+        if name in spec["cookie_names"] and cookie.get("value"):
             result[name] = sanitize_cookie(cookie["value"])
     return result
 
 
-def read_auth_cookies(driver):
+def naver_cookies(cookies):
+    return platform_cookies(cookies, "chzzk")
+
+
+def read_auth_cookies(driver, platform="chzzk"):
     from selenium.common.exceptions import NoSuchWindowException, WebDriverException
 
+    spec = PLATFORM_AUTH_SPECS.get(platform, PLATFORM_AUTH_SPECS["chzzk"])
+    required_names = spec["cookie_names"]
     # Chromium's browser cookie store includes HttpOnly cookies even after a
     # login redirect changes the current domain or a popup becomes active.
     browser_name = getattr(driver, "capabilities", {}).get("browserName", "").lower()
@@ -52,10 +84,11 @@ def read_auth_cookies(driver):
         getattr(driver, "execute_cdp_cmd", None)
     ):
         with contextlib.suppress(WebDriverException):
-            cookies = naver_cookies(
-                driver.execute_cdp_cmd("Storage.getCookies", {}).get("cookies", [])
+            cookies = platform_cookies(
+                driver.execute_cdp_cmd("Storage.getCookies", {}).get("cookies", []),
+                platform,
             )
-            if all(cookies.get(name) for name in AUTH_COOKIE_NAMES):
+            if all(cookies.get(name) for name in required_names):
                 return cookies
     cookies = {}
     handles = driver.window_handles
@@ -69,8 +102,8 @@ def read_auth_cookies(driver):
             driver.switch_to.window(handle)
             driver.switch_to.default_content()
             host = urlparse(driver.current_url).hostname or ""
-            if host == "naver.com" or host.endswith(".naver.com"):
-                cookies.update(naver_cookies(driver.get_cookies()))
+            if _domain_matches(host, spec["domains"]):
+                cookies.update(platform_cookies(driver.get_cookies(), platform))
         except NoSuchWindowException:
             # A popup may close between enumerating and selecting its handle.
             continue
@@ -80,10 +113,11 @@ def read_auth_cookies(driver):
     return cookies
 
 
-def collect_browser_cookies(browser, wait_for_login):
+def collect_browser_cookies(browser, wait_for_login, platform="chzzk"):
     from selenium import webdriver
     from selenium.common.exceptions import TimeoutException, WebDriverException
 
+    spec = PLATFORM_AUTH_SPECS.get(platform, PLATFORM_AUTH_SPECS["chzzk"])
     factories = {
         "chrome": webdriver.Chrome,
         "edge": webdriver.Edge,
@@ -101,10 +135,14 @@ def collect_browser_cookies(browser, wait_for_login):
         driver.set_page_load_timeout(30)
         # A slow ad/subresource must not discard an already usable login page.
         with contextlib.suppress(TimeoutException):
-            driver.get(NAVER_LOGIN_URL)
+            driver.get(spec["login_url"])
         cookies = wait_for_login(driver)
         # Keep the successful snapshot instead of rereading a redirected tab.
-        return cookies if isinstance(cookies, dict) else read_auth_cookies(driver)
+        return (
+            cookies
+            if isinstance(cookies, dict)
+            else read_auth_cookies(driver, platform)
+        )
     finally:
         if driver is not None:
             with contextlib.suppress(WebDriverException):
@@ -112,6 +150,8 @@ def collect_browser_cookies(browser, wait_for_login):
 
 
 def main():
+    platform = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] in PLATFORM_AUTH_SPECS else "chzzk"
+    required_names = PLATFORM_AUTH_SPECS[platform]["cookie_names"]
     cancel = threading.Event()
 
     def commands():
@@ -124,8 +164,8 @@ def main():
     def wait(driver):
         deadline = time.monotonic() + 180
         while not cancel.wait(1):
-            cookies = read_auth_cookies(driver)
-            if all(cookies.get(name) for name in AUTH_COOKIE_NAMES):
+            cookies = read_auth_cookies(driver, platform)
+            if all(cookies.get(name) for name in required_names):
                 return cookies
             if time.monotonic() > deadline:
                 break
@@ -135,8 +175,8 @@ def main():
         # Driver libraries sometimes print diagnostics to stdout on Windows.
         # Only our final JSON response belongs on the private protocol pipe.
         with contextlib.redirect_stdout(sys.stderr):
-            cookies = collect_browser_cookies(sys.argv[1], wait)
-        if not all(cookies.get(name) for name in AUTH_COOKIE_NAMES):
+            cookies = collect_browser_cookies(sys.argv[1], wait, platform=platform)
+        if not all(cookies.get(name) for name in required_names):
             raise ValueError()
         print(json.dumps({"cookies": cookies}), flush=True)
         return 0

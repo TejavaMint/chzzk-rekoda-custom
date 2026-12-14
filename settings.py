@@ -1,3 +1,4 @@
+import math
 import os
 from copy import deepcopy
 
@@ -16,22 +17,30 @@ from config_store import (
     DEFAULT_DOH_URL,
     DEFAULT_OUTPUT_FORMAT,
     DEFAULT_RECORDING_SPLIT_MINUTES,
+    DEFAULT_RECORDING_SPLIT_MODE,
+    DEFAULT_RECORDING_SPLIT_SIZE_MB,
     DEFAULT_RESCAN_INTERVAL_SECONDS,
     ENCODER_PRESETS,
+    FIXED_OUTPUT_DIR,
     MAX_RECORDING_SPLIT_MINUTES,
+    MAX_RECORDING_SPLIT_SIZE_MB,
     MAX_RESCAN_INTERVAL_SECONDS,
+    MIN_RECORDING_SPLIT_SIZE_MB,
     MIN_RESCAN_INTERVAL_SECONDS,
     SAFE_CHANNEL_ID,
+    TWITCASTING_COOKIE_NAMES,
     ConfigError,
     ConfigStore,
     clamp_int,
     default_config,
     format_split_interval,
+    format_split_size,
     normalize_bitrate,
     normalize_channel_identifier,
     normalize_doh_url,
     normalize_encoder_preset,
     normalize_output_format,
+    sanitize_channel_password,
     sanitize_cookie,
     script_directory,
 )
@@ -46,7 +55,22 @@ from i18n import (
     state_label,
     translate,
 )
-from recording_options import DIRECT_QUALITIES, H264_ENCODERS, normalize_quality
+from platforms import (
+    PLATFORM_CHZZK,
+    PLATFORM_TWITCASTING,
+    channel_platform,
+    fetch_twitcasting_channel,
+    find_channel,
+    parse_channel_input,
+    platform_tag,
+)
+from recording_options import (
+    DIRECT_QUALITIES,
+    H264_ENCODERS,
+    normalize_quality,
+    normalize_split_mode,
+    normalize_split_size_mb,
+)
 
 
 def print_preset_help(encoder, t):
@@ -130,21 +154,31 @@ def print_language_menu():
         print(f"{idx}. {name} ({code})")
 
 
-def collect_cli_cookies(browser, language=None, confirm=None):
+def collect_cli_cookies(browser, language=None, confirm=None, platform="chzzk"):
     from browser_login import collect_browser_cookies
 
     prompt = translate(language or current_language(), "settings.browser_login_wait")
-    return collect_browser_cookies(browser, lambda driver: (confirm or input)(prompt))
+    return collect_browser_cookies(
+        browser,
+        lambda driver: (confirm or input)(prompt),
+        platform=platform,
+    )
 
 
-def import_cookies_from_browser(browser):
+def import_cookies_from_browser(browser, platform="chzzk"):
+    required_names = (
+        TWITCASTING_COOKIE_NAMES if platform == PLATFORM_TWITCASTING else AUTH_COOKIE_NAMES
+    )
+    config_key = (
+        "twitcasting_cookies" if platform == PLATFORM_TWITCASTING else "cookies"
+    )
     try:
-        browser_cookies = collect_cli_cookies(browser)
-        missing = [name for name in AUTH_COOKIE_NAMES if not browser_cookies.get(name)]
+        browser_cookies = collect_cli_cookies(browser, platform=platform)
+        missing = [name for name in required_names if not browser_cookies.get(name)]
         if missing:
             print(t("settings.browser_cookies_missing", cookies=", ".join(missing)))
             return False
-        config["cookies"] = {name: browser_cookies[name] for name in AUTH_COOKIE_NAMES}
+        config[config_key] = {name: browser_cookies[name] for name in required_names}
         save_config(config)
         print(t("settings.browser_cookies_saved"))
         return True
@@ -203,7 +237,7 @@ def choose_channel_by_search():
 
     print(t("settings.channel_search_results"))
     for index, channel in enumerate(results, start=1):
-        registered = find_channel_by_id(config["channels"], channel["id"])
+        registered = find_channel(config["channels"], channel["id"], PLATFORM_CHZZK)
         status = t("settings.already_registered_marker") if registered else ""
         print(
             t(
@@ -226,30 +260,39 @@ def choose_channel_by_search():
     if not 1 <= selected_index <= len(results):
         print(t("settings.invalid_channel_number"))
         return None
-    selected = results[selected_index - 1]
+    selected = dict(results[selected_index - 1], platform=PLATFORM_CHZZK)
 
-    duplicate = find_channel_by_id(config["channels"], selected["id"])
+    duplicate = find_channel(config["channels"], selected["id"], PLATFORM_CHZZK)
     if duplicate:
         print_duplicate_channel(duplicate)
         return None
     return selected
 
 
-def choose_channel_by_id():
-    channel_id = str(input(t("settings.prompt_channel_id"))).strip()
-    if not SAFE_CHANNEL_ID.fullmatch(channel_id):
-        print(t("settings.invalid_channel_id"))
+def choose_channel_by_link_or_id():
+    raw_input = str(input(t("settings.prompt_link_or_id"))).strip()
+    parsed = parse_channel_input(raw_input)
+    if parsed is None:
+        print(t("settings.invalid_link_or_id"))
         return None
+    platform_name, channel_id = parsed
 
-    duplicate = find_channel_by_id(config["channels"], channel_id)
+    duplicate = find_channel(config["channels"], channel_id, platform_name)
     if duplicate:
         print_duplicate_channel(duplicate)
         return None
 
     print(t("settings.channel_lookup_in_progress"))
-    channel, error = fetch_chzzk_channel(channel_id, current_language())
-    if error:
-        print(t("settings.channel_lookup_failed", error=error))
+    if platform_name == PLATFORM_TWITCASTING:
+        channel, error = fetch_twitcasting_channel(
+            channel_id, current_language(), config.get("twitcasting_cookies")
+        )
+    else:
+        channel, error = fetch_chzzk_channel(channel_id, current_language())
+        if channel is not None:
+            channel = dict(channel, platform=PLATFORM_CHZZK)
+    if error or channel is None:
+        print(t("settings.channel_lookup_failed", error=error or "unknown"))
         return None
     print(
         t(
@@ -261,78 +304,57 @@ def choose_channel_by_id():
     return channel
 
 
+def choose_channel_by_id():
+    return choose_channel_by_link_or_id()
+
+
 def add_selected_channel(channel):
+    platform_name = channel_platform(channel)
     channel_id = channel["id"]
     name = channel["name"]
-    duplicate_names = channels_with_name(
-        config["channels"], name, exclude_id=channel_id
-    )
-    if duplicate_names:
-        duplicate_ids = ", ".join(item["id"] for item in duplicate_names)
-        print(
-            t(
-                "settings.duplicate_channel_name_warning",
-                name=name,
-                channel_ids=duplicate_ids,
-            )
+    duplicate = find_channel(config["channels"], channel_id, platform_name)
+    if duplicate:
+        print_duplicate_channel(duplicate)
+        return
+
+    password = ""
+    if platform_name == PLATFORM_TWITCASTING:
+        password = sanitize_channel_password(
+            input(t("settings.prompt_twitcasting_password"))
         )
 
-    default_output_dir = safe_channel_folder_name(name, channel_id)
-    output_dir = (
-        str(
-            input(
-                t(
-                    "settings.prompt_output_dir",
-                    default_output_dir=default_output_dir,
-                )
-            )
-        ).strip()
-        or default_output_dir
+    output_dir = FIXED_OUTPUT_DIR
+    if not create_output_directory(output_dir):
+        return
+
+    current_count = len(config["channels"])
+    used_identifiers = {item.get("identifier") for item in config["channels"]}
+    identifier = normalize_channel_identifier(
+        f"ch{current_count + 1}",
+        current_count + 1,
+        used_identifiers,
     )
-
-    while True:
-        answer = str(
-            input(
-                t(
-                    "settings.confirm_channel",
-                    channel_id=channel_id,
-                    name=name,
-                    output_dir=output_dir,
-                )
-            )
-        ).strip()
-        if answer.lower() == "y":
-            duplicate = find_channel_by_id(config["channels"], channel_id)
-            if duplicate:
-                print_duplicate_channel(duplicate)
-                return
-            if not create_output_directory(output_dir):
-                return
-
-            current_count = len(config["channels"])
-            used_identifiers = {item.get("identifier") for item in config["channels"]}
-            identifier = normalize_channel_identifier(
-                f"ch{current_count + 1}",
-                current_count + 1,
-                used_identifiers,
-            )
-            config["channels"].append(
-                {
-                    "id": channel_id,
-                    "name": name,
-                    "output_dir": output_dir,
-                    "identifier": identifier,
-                    "active": "on",
-                }
-            )
-            config["delays"][identifier] = current_count
-            save_config(config)
-            print(t("settings.channel_added"))
-            return
-        if answer.lower() == "n":
-            print(t("settings.reenter"))
-            return
-        try_again()
+    config["channels"].append(
+        {
+            "platform": platform_name,
+            "id": channel_id,
+            "name": name,
+            "output_dir": output_dir,
+            "password": password,
+            "identifier": identifier,
+            "active": "on",
+        }
+    )
+    config["delays"][identifier] = current_count
+    save_config(config)
+    print(
+        t(
+            "settings.channel_added_unified",
+            tag=platform_tag(platform_name),
+            name=name,
+            output_dir=output_dir,
+        )
+    )
 
 
 def edit_quality(value):
@@ -406,18 +428,69 @@ def edit_codec(kind):
         save_config(config)
 
 
+def prompt_split_size_mb():
+    print(t("settings.choose_size_unit"))
+    print(t("settings.unit_gb"))
+    print(t("settings.unit_mb"))
+    unit_choice = input(t("settings.prompt_choice")).strip()
+    if unit_choice == "1":
+        raw = input(t("settings.prompt_split_gb")).strip()
+        try:
+            gb_val = float(raw)
+        except ValueError:
+            print(t("settings.invalid_split_size"))
+            return None
+        if not math.isfinite(gb_val) or gb_val <= 0:
+            print(t("settings.invalid_split_size"))
+            return None
+        size_mb = round(gb_val * 1000)
+    elif unit_choice == "2":
+        raw = input(t("settings.prompt_split_mb")).strip()
+        try:
+            size_mb = int(raw)
+        except ValueError:
+            print(t("settings.invalid_split_size"))
+            return None
+    else:
+        try_again()
+        return None
+
+    if not MIN_RECORDING_SPLIT_SIZE_MB <= size_mb <= MAX_RECORDING_SPLIT_SIZE_MB:
+        print(t("settings.invalid_split_size"))
+        return None
+    return size_mb
+
+
 def edit_channel_recording():
     for index, channel in enumerate(config["channels"], 1):
-        print(f"{index}. {channel['name']}")
+        print(f"{index}. {platform_tag(channel_platform(channel))} {channel['name']}")
     try:
         index = int(input(t("gui.select_channel") + ": ")) - 1
         if not 0 <= index < len(config["channels"]):
             raise ValueError(t("settings.invalid_channel_number"))
         channel = deepcopy(config["channels"][index])
-        interval = int(input(t("gui.cli_split_prompt")))
-        if not -1 <= interval <= MAX_RECORDING_SPLIT_MINUTES:
+        split_mode_choice = input(t("settings.channel_split_prompt")).strip()
+        if split_mode_choice == "-1":
+            channel["recording_split_mode"] = None
+            channel["recording_split_minutes"] = None
+            channel["recording_split_size_mb"] = None
+        elif split_mode_choice == "0":
+            channel["recording_split_mode"] = "off"
+        elif split_mode_choice == "1":
+            size_mb = prompt_split_size_mb()
+            if size_mb is None:
+                return
+            channel["recording_split_mode"] = "size"
+            channel["recording_split_size_mb"] = size_mb
+        elif split_mode_choice == "2":
+            minutes = int(input(t("settings.channel_split_minutes_prompt")).strip())
+            if not 1 <= minutes <= MAX_RECORDING_SPLIT_MINUTES:
+                raise ValueError(t("settings.invalid_number"))
+            channel["recording_split_mode"] = "time"
+            channel["recording_split_minutes"] = minutes
+        else:
             raise ValueError(t("settings.invalid_number"))
-        channel["recording_split_minutes"] = None if interval == -1 else interval
+
         inherit = input(t("gui.cli_quality_inherit")).strip()
         if inherit == "1":
             channel["quality_settings"] = None
@@ -427,14 +500,55 @@ def edit_channel_recording():
             )
         else:
             raise ValueError(t("settings.invalid_number"))
-        previous_hour = input(t("gui.cli_previous_hour_channel")).strip()
-        if previous_hour not in {"1", "2", "3"}:
-            raise ValueError(t("settings.invalid_number"))
-        channel["record_previous_hour"] = {"1": None, "2": True, "3": False}[previous_hour]
+        if channel_platform(channel) == PLATFORM_CHZZK:
+            previous_hour = input(t("gui.cli_previous_hour_channel")).strip()
+            if previous_hour not in {"1", "2", "3"}:
+                raise ValueError(t("settings.invalid_number"))
+            channel["record_previous_hour"] = {"1": None, "2": True, "3": False}[previous_hour]
         config["channels"][index] = channel
         save_config(config)
     except ValueError:
         print(t("gui.invalid_quality"))
+
+
+def edit_channel_password():
+    tc_channels = [
+        (idx, ch)
+        for idx, ch in enumerate(config["channels"])
+        if channel_platform(ch) == PLATFORM_TWITCASTING
+    ]
+    if not tc_channels:
+        print(t("settings.no_twitcasting_channels"))
+        return
+
+    for num, (_, channel) in enumerate(tc_channels, start=1):
+        marker = (
+            t("settings.password_set_marker")
+            if channel.get("password")
+            else t("settings.password_unset_marker")
+        )
+        print(f"{num}. {channel['name']} ({channel['id']}) {marker}")
+
+    raw_choice = input(t("settings.prompt_select_password_channel")).strip()
+    if raw_choice == "0":
+        return
+    try:
+        sel = int(raw_choice)
+    except ValueError:
+        print(t("settings.invalid_channel_number"))
+        return
+    if not 1 <= sel <= len(tc_channels):
+        print(t("settings.invalid_channel_number"))
+        return
+
+    orig_idx, target = tc_channels[sel - 1]
+    new_pw = sanitize_channel_password(input(t("settings.prompt_new_channel_password")))
+    config["channels"][orig_idx]["password"] = new_pw
+    save_config(config)
+    if new_pw:
+        print(t("settings.channel_password_saved", name=target["name"]))
+    else:
+        print(t("settings.channel_password_cleared", name=target["name"]))
 
 
 def edit_channels():
@@ -445,9 +559,9 @@ def edit_channels():
             print(t("gui.cli_add_menu"))
             add_choice = str(input(t("settings.prompt_choice"))).strip()
             if add_choice == "1":
-                selected_channel = choose_channel_by_search()
+                selected_channel = choose_channel_by_link_or_id()
             elif add_choice == "2":
-                selected_channel = choose_channel_by_id()
+                selected_channel = choose_channel_by_search()
             elif add_choice == "0":
                 continue
             else:
@@ -469,7 +583,7 @@ def edit_channels():
                         "settings.channel_list_item",
                         idx=idx,
                         channel_id=channel["id"],
-                        name=channel["name"],
+                        name=f"{platform_tag(channel_platform(channel))} {channel['name']}",
                     )
                 )
 
@@ -508,7 +622,7 @@ def edit_channels():
                         "settings.channel_list_item_status",
                         idx=idx,
                         channel_id=channel["id"],
-                        name=channel["name"],
+                        name=f"{platform_tag(channel_platform(channel))} {channel['name']}",
                         status=status,
                     )
                 )
@@ -536,7 +650,12 @@ def edit_channels():
         elif choice1 == "0":
             break
         elif choice1 == "4":
+            if not config["channels"]:
+                print(t("settings.no_channels_toggle"))
+                continue
             edit_channel_recording()
+        elif choice1 == "5":
+            edit_channel_password()
         else:
             try_again()
 
@@ -588,56 +707,96 @@ def edit_recording():
             print(t("settings.output_format_changed", format=new_format))
 
         elif choice2 == "4":
+            current_mode = normalize_split_mode(
+                config.get("recording_split_mode"), DEFAULT_RECORDING_SPLIT_MODE
+            )
             current_split = clamp_int(
                 config.get("recording_split_minutes"),
                 DEFAULT_RECORDING_SPLIT_MINUTES,
                 0,
                 MAX_RECORDING_SPLIT_MINUTES,
             )
-            print(
-                t(
-                    "settings.current_split",
-                    interval=format_split_interval(current_split, current_language()),
-                )
+            current_size_mb = normalize_split_size_mb(
+                config.get("recording_split_size_mb"), DEFAULT_RECORDING_SPLIT_SIZE_MB
             )
-            print(t("settings.choose_split_unit"))
-            print(t("settings.unit_hours"))
-            print(t("settings.unit_minutes"))
-            print(t("settings.unit_disable"))
-            unit_choice = input(t("settings.prompt_choice")).strip()
-
-            if unit_choice == "1":
-                split_hours = clamp_int(
-                    input(t("settings.prompt_split_hours")),
-                    DEFAULT_RECORDING_SPLIT_MINUTES,
-                    0,
-                    MAX_RECORDING_SPLIT_MINUTES // 60,
+            if current_mode == "size":
+                print(
+                    t(
+                        "settings.current_split_size",
+                        size=format_split_size(current_size_mb, current_language()),
+                    )
                 )
-                new_split = split_hours * 60
-            elif unit_choice == "2":
-                new_split = clamp_int(
-                    input(t("settings.prompt_split_minutes")),
-                    DEFAULT_RECORDING_SPLIT_MINUTES,
-                    0,
-                    MAX_RECORDING_SPLIT_MINUTES,
+            elif current_mode == "time" and current_split > 0:
+                print(
+                    t(
+                        "settings.current_split",
+                        interval=format_split_interval(current_split, current_language()),
+                    )
                 )
-            elif unit_choice == "3":
-                new_split = 0
             else:
-                try_again()
-                continue
+                print(t("settings.current_split_off"))
 
-            config["recording_split_minutes"] = new_split
-            save_config(config)
-            if new_split == 0:
-                print(t("settings.split_disabled"))
-            else:
+            print(t("settings.choose_split_mode"))
+            print(t("settings.split_mode_size"))
+            print(t("settings.split_mode_time"))
+            print(t("settings.split_mode_off"))
+            mode_choice = input(t("settings.prompt_choice")).strip()
+
+            if mode_choice == "1":
+                size_mb = prompt_split_size_mb()
+                if size_mb is None:
+                    continue
+                config["recording_split_mode"] = "size"
+                config["recording_split_size_mb"] = size_mb
+                save_config(config)
+                print(
+                    t(
+                        "settings.split_size_changed",
+                        size=format_split_size(size_mb, current_language()),
+                    )
+                )
+            elif mode_choice == "2":
+                print(t("settings.choose_split_unit"))
+                print(t("settings.unit_hours"))
+                print(t("settings.unit_minutes"))
+                unit_choice = input(t("settings.prompt_choice")).strip()
+                if unit_choice == "1":
+                    split_hours = clamp_int(
+                        input(t("settings.prompt_split_hours")),
+                        0,
+                        1,
+                        MAX_RECORDING_SPLIT_MINUTES // 60,
+                    )
+                    new_split = split_hours * 60
+                elif unit_choice == "2":
+                    new_split = clamp_int(
+                        input(t("settings.prompt_split_minutes")),
+                        0,
+                        1,
+                        MAX_RECORDING_SPLIT_MINUTES,
+                    )
+                else:
+                    try_again()
+                    continue
+                if new_split <= 0:
+                    try_again()
+                    continue
+                config["recording_split_mode"] = "time"
+                config["recording_split_minutes"] = new_split
+                save_config(config)
                 print(
                     t(
                         "settings.split_changed",
                         interval=format_split_interval(new_split, current_language()),
                     )
                 )
+            elif mode_choice == "3":
+                config["recording_split_mode"] = "off"
+                save_config(config)
+                print(t("settings.split_disabled"))
+            else:
+                try_again()
+                continue
 
         elif choice2 == "5":
             edit_global_quality()
@@ -655,10 +814,19 @@ def edit_recording():
             try_again()
 
 
-def edit_auth():
+def _edit_platform_auth(platform_name):
+    is_tc = platform_name == PLATFORM_TWITCASTING
+    required_names = TWITCASTING_COOKIE_NAMES if is_tc else AUTH_COOKIE_NAMES
+    config_key = "twitcasting_cookies" if is_tc else "cookies"
+    title_key = (
+        "settings.twitcasting_cookie_title" if is_tc else "settings.cookie_title"
+    )
     while True:
-        has_cookies = all(config["cookies"].get(name) for name in AUTH_COOKIE_NAMES)
-        print("\n" + t("settings.cookie_title"))
+        cookie_dict = config.setdefault(
+            config_key, {name: "" for name in required_names}
+        )
+        has_cookies = all(cookie_dict.get(name) for name in required_names)
+        print("\n" + t(title_key))
         print(
             t(
                 "settings.cookie_status",
@@ -684,22 +852,45 @@ def edit_auth():
                     browser=browser_name,
                 )
             )
-            import_cookies_from_browser(browser)
+            import_cookies_from_browser(browser, platform=platform_name)
 
         elif cookie_choice == "2":
-            ses = sanitize_cookie(input(t("settings.prompt_ses")))
-            aut = sanitize_cookie(input(t("settings.prompt_aut")))
-            config["cookies"]["NID_SES"] = ses
-            config["cookies"]["NID_AUT"] = aut
-            save_config(config)
-            print(t("settings.cookies_saved"))
+            if is_tc:
+                tc_id = sanitize_cookie(input(t("settings.prompt_tc_id")))
+                tc_ss = sanitize_cookie(input(t("settings.prompt_tc_ss")))
+                config["twitcasting_cookies"] = {"tc_id": tc_id, "tc_ss": tc_ss}
+                save_config(config)
+                print(t("settings.tc_cookies_saved"))
+            else:
+                ses = sanitize_cookie(input(t("settings.prompt_ses")))
+                aut = sanitize_cookie(input(t("settings.prompt_aut")))
+                config["cookies"]["NID_SES"] = ses
+                config["cookies"]["NID_AUT"] = aut
+                save_config(config)
+                print(t("settings.cookies_saved"))
 
         elif cookie_choice == "3":
-            config["cookies"] = {"NID_SES": "", "NID_AUT": ""}
+            config[config_key] = {name: "" for name in required_names}
             save_config(config)
-            print(t("settings.cookies_deleted"))
+            print(
+                t("settings.tc_cookies_deleted" if is_tc else "settings.cookies_deleted")
+            )
 
         elif cookie_choice == "0":
+            break
+        else:
+            try_again()
+
+
+def edit_auth():
+    while True:
+        print("\n" + t("settings.cli_auth_platform_menu"))
+        choice = str(input(t("settings.prompt_choice"))).strip()
+        if choice == "1":
+            _edit_platform_auth(PLATFORM_CHZZK)
+        elif choice == "2":
+            _edit_platform_auth(PLATFORM_TWITCASTING)
+        elif choice == "0":
             break
         else:
             try_again()
@@ -833,10 +1024,4 @@ def main():
 
 
 if __name__ == "__main__":
-    import sys
-
-    if "--browser-login" in sys.argv[1:]:
-        from console_login import interactive_main
-
-        raise SystemExit(interactive_main(sys.argv[1:]))
     raise SystemExit(main())

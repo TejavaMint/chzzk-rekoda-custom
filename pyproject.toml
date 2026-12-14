@@ -1,7 +1,7 @@
 [project]
 name = "chzzk-rekoda"
 version = "0.1.0"
-description = "Add your description here"
+description = "CLI automatic recorder for CHZZK and TwitCasting live streams"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -14,9 +14,6 @@ dependencies = [
     "streamlink",
     "uvloop; sys_platform != 'win32'",
 ]
-
-[project.optional-dependencies]
-gui = ["PySide6>=6.8,<7"]
 
 [tool.uv.pip]
 compile-bytecode = true

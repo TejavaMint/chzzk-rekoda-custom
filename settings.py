@@ -724,7 +724,8 @@ def edit_recording():
                 print(
                     t(
                         "settings.current_split_size",
-                        size=format_windows_split_size(current_size_mb),
+                        size=format_split_size(current_size_mb, current_language()),
+                        binary_size=format_windows_split_size(current_size_mb),
                     )
                 )
             elif current_mode == "time" and current_split > 0:

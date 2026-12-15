@@ -2324,11 +2324,11 @@ _CUSTOM_TEXT = {
         "TwitCasting Cookie を削除しました。",
     ),
     "settings.current_split_size": (
-        "현재 분할 설정: 용량 기준 {size}",
-        "Current split setting: size {size}",
-        "当前分割设置：按大小 {size}",
-        "目前分割設定：依容量 {size}",
-        "現在の分割設定: 容量 {size}",
+        "현재 분할 설정: 용량 기준 {size} (10진수) / {binary_size} (2진수)",
+        "Current split setting: size {size} (decimal) / {binary_size} (binary)",
+        "当前分割设置：按大小 {size}（十进制）/ {binary_size}（二进制）",
+        "目前分割設定：依容量 {size}（十進位）/ {binary_size}（二進位）",
+        "現在の分割設定: 容量 {size}（10進）/ {binary_size}（2進）",
     ),
     "settings.current_split_off": (
         "현재 분할 설정: 사용 안 함",

@@ -174,7 +174,7 @@ class CustomCliTests(unittest.TestCase):
         ):
             settings.edit_recording()
         output = "\n".join(printed)
-        self.assertIn("현재 분할 설정: 용량 기준 9.31 GB", output)
+        self.assertIn("현재 분할 설정: 용량 기준 10 GB (10진수) / 9.31 GB (2진수)", output)
         self.assertNotIn("(10,000 MB, 십진수)", output)
         self.assertNotIn("(십진수 Hard Cap)", output)
         self.assertIn("용량 기준 분할이 10 GB로 변경되었습니다.", output)

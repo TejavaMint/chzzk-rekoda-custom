@@ -675,6 +675,20 @@ def format_split_size(language, size_mb):
     return translate(language, "common.split_size_mb", mb=mb)
 
 
+def format_windows_split_size(size_mb):
+    bytes_val = max(1, int(size_mb)) * 1_000_000
+    gib = 1024 ** 3
+    mib = 1024 ** 2
+    if bytes_val >= gib:
+        value = bytes_val / gib
+        unit = "GB"
+    else:
+        value = bytes_val / mib
+        unit = "MB"
+    formatted = f"{value:.2f}".rstrip("0").rstrip(".")
+    return f"{formatted} {unit}"
+
+
 def language_options():
     return list(SUPPORTED_LANGUAGES.items())
 
@@ -1840,7 +1854,7 @@ _GUI_TEXT.update({
     "install_mode_prompt": ("번호 [기본값: 1]: ", "Number [default: 1]: ", "编号 [默认：1]：", "編號 [預設：1]：", "番号 [既定: 1]: "),
     "install_gui_ready": ("설치가 완료되었습니다. GUI를 엽니다. 처음 실행하면 설정 마법사가 표시됩니다.", "Installation complete. Opening the GUI; the setup wizard appears on first launch.", "安装完成。正在打开 GUI，首次启动将显示设置向导。", "安裝完成。正在開啟 GUI，首次啟動會顯示設定精靈。", "インストールが完了しました。GUI を開きます。初回は設定ウィザードが表示されます。"),
     "install_failed": ("설치를 완료하지 못했습니다: {error}", "Installation could not finish: {error}", "无法完成安装：{error}", "無法完成安裝：{error}", "インストールを完了できませんでした: {error}"),
-    "cli_main_menu": ("1. 채널 관리\n2. 녹화 · 화질\n3. 인코딩\n4. 로그인 설정 (치지직 · 트위캐스)\n5. 네트워크\n6. 언어 · 로그\n0. 종료", "1. Channels\n2. Recording and quality\n3. Encoding\n4. Login (CHZZK / TwitCasting)\n5. Network\n6. Language and logs\n0. Exit", "1. 频道管理\n2. 录制与画质\n3. 编码\n4. 登录设置 (CHZZK / TwitCasting)\n5. 网络\n6. 语言与日志\n0. 退出", "1. 頻道管理\n2. 錄製與畫質\n3. 編碼\n4. 登入設定 (CHZZK / TwitCasting)\n5. 網路\n6. 語言與記錄\n0. 結束", "1. チャンネル管理\n2. 録画・画質\n3. エンコード\n4. ログイン設定 (CHZZK / TwitCasting)\n5. ネットワーク\n6. 言語・ログ\n0. 終了"),
+    "cli_main_menu": ("1. 채널 관리\n2. 녹화 · 화질\n3. 인코딩\n4. 로그인 설정\n5. 네트워크\n6. 언어 · 로그\n0. 종료", "1. Channels\n2. Recording and quality\n3. Encoding\n4. Login\n5. Network\n6. Language and logs\n0. Exit", "1. 频道管理\n2. 录制与画质\n3. 编码\n4. 登录设置\n5. 网络\n6. 语言与日志\n0. 退出", "1. 頻道管理\n2. 錄製與畫質\n3. 編碼\n4. 登入設定\n5. 網路\n6. 語言與記錄\n0. 結束", "1. チャンネル管理\n2. 録画・画質\n3. エンコード\n4. ログイン設定\n5. ネットワーク\n6. 言語・ログ\n0. 終了"),
     "cli_channel_menu": ("1. 채널 추가\n2. 채널 삭제\n3. 녹화 사용 여부\n4. 채널별 분할 · 화질 · 최근 1시간\n5. 채널 비밀번호 변경/삭제 (트위캐스)\n0. 뒤로", "1. Add channel\n2. Remove channel\n3. Enable recording\n4. Channel split, quality and previous hour\n5. Edit/clear channel password (TwitCasting)\n0. Back", "1. 添加频道\n2. 删除频道\n3. 启用录制\n4. 频道分割、画质与最近一小时\n5. 修改/清除频道密码 (TwitCasting)\n0. 返回", "1. 新增頻道\n2. 刪除頻道\n3. 啟用錄製\n4. 頻道分割、畫質與最近一小時\n5. 變更/清除頻道密碼 (TwitCasting)\n0. 返回", "1. チャンネル追加\n2. チャンネル削除\n3. 録画の有効化\n4. チャンネル別の分割・画質・直近1時間\n5. チャンネルパスワード変更/削除 (TwitCasting)\n0. 戻る"),
     "cli_recording_menu": ("1. 다운로드 스레드\n2. 방송 확인 간격\n3. 파일 형식\n4. 기본 분할 설정 (용량 · 시간)\n5. 기본 화질 · FPS\n0. 뒤로", "1. Download threads\n2. Broadcast check interval\n3. File format\n4. Default split settings (size / time)\n5. Default quality and FPS\n0. Back", "1. 下载线程\n2. 直播检查间隔\n3. 文件格式\n4. 默认分割设置 (大小 / 时间)\n5. 默认画质与 FPS\n0. 返回", "1. 下載執行緒\n2. 直播檢查間隔\n3. 檔案格式\n4. 預設分割設定 (容量 / 時間)\n5. 預設畫質與 FPS\n0. 返回", "1. ダウンロードスレッド\n2. 配信確認間隔\n3. ファイル形式\n4. 既定の分割設定 (容量 / 時間)\n5. 既定の画質・FPS\n0. 戻る"),
     "cli_encoding_menu": ("1. H.264\n2. HEVC (H.265)\n3. AV1\n0. 뒤로", "1. H.264\n2. HEVC (H.265)\n3. AV1\n0. Back", "1. H.264\n2. HEVC (H.265)\n3. AV1\n0. 返回", "1. H.264\n2. HEVC (H.265)\n3. AV1\n0. 返回", "1. H.264\n2. HEVC (H.265)\n3. AV1\n0. 戻る"),
@@ -1848,7 +1862,7 @@ _GUI_TEXT.update({
     "cli_browser_menu": ("1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. 뒤로", "1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. Back", "1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. 返回", "1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. 返回", "1. Chrome\n2. Microsoft Edge\n3. Firefox\n0. 戻る"),
     "cli_network_menu": ("1. DNS-over-HTTPS 사용 여부\n2. DoH 주소 변경\n3. 기본 주소 복원\n0. 뒤로", "1. Toggle DNS-over-HTTPS\n2. Change DoH URL\n3. Restore default URL\n0. Back", "1. 启用 DNS-over-HTTPS\n2. 修改 DoH 地址\n3. 恢复默认地址\n0. 返回", "1. 啟用 DNS-over-HTTPS\n2. 變更 DoH 位址\n3. 還原預設位址\n0. 返回", "1. DNS-over-HTTPS の有効化\n2. DoH URL の変更\n3. 既定の URL に戻す\n0. 戻る"),
     "cli_app_menu": ("1. 언어 변경\n2. 파일 로그 사용 여부\n0. 뒤로", "1. Change language\n2. Toggle file logging\n0. Back", "1. 修改语言\n2. 文件日志开关\n0. 返回", "1. 變更語言\n2. 檔案記錄開關\n0. 返回", "1. 言語変更\n2. ファイルログの有効化\n0. 戻る"),
-    "cli_add_menu": ("1. 링크/ID로 추가 (치지직 · 트위캐스 자동 판별)\n2. 치지직 채널 이름으로 검색\n0. 뒤로", "1. Add by link or ID (auto-detect CHZZK / TwitCasting)\n2. Search CHZZK by name\n0. Back", "1. 通过链接或 ID 添加（自动识别 CHZZK / TwitCasting）\n2. 按名称搜索 CHZZK 频道\n0. 返回", "1. 透過連結或 ID 新增（自動辨識 CHZZK / TwitCasting）\n2. 以名稱搜尋 CHZZK 頻道\n0. 返回", "1. リンク/ID で追加（CHZZK / TwitCasting 自動判別）\n2. CHZZK チャンネル名で検索\n0. 戻る"),
+    "cli_add_menu": ("1. 치지직 채널 이름으로 검색\n2. 링크/ID로 추가 (치지직 · 트위캐스 자동 판별)\n0. 뒤로", "1. Search CHZZK by name\n2. Add by link or ID (auto-detect CHZZK / TwitCasting)\n0. Back", "1. 按名称搜索 CHZZK 频道\n2. 通过链接或 ID 添加（自动识别 CHZZK / TwitCasting）\n0. 返回", "1. 以名稱搜尋 CHZZK 頻道\n2. 透過連結或 ID 新增（自動辨識 CHZZK / TwitCasting）\n0. 返回", "1. CHZZK チャンネル名で検索\n2. リンク/ID で追加（CHZZK / TwitCasting 自動判別）\n0. 戻る"),
     "login_timeout": ("로그인 대기 시간이 지났습니다. 로그인 창을 다시 열어 진행하세요.", "The login wait timed out. Open the login window again to continue.", "登录等待已超时，请重新打开登录窗口。", "登入等待已逾時，請重新開啟登入視窗。", "ログインの待機時間を超えました。ログイン画面を開き直してください。"),
 })
 
@@ -2184,18 +2198,18 @@ for _key, _texts in _RECORDING_STOP_TEXT.items():
 
 _CUSTOM_TEXT = {
     "common.split_size_gb": (
-        "{gb:g} GB ({mb:,} MB, 십진수)",
-        "{gb:g} GB ({mb:,} MB, decimal)",
-        "{gb:g} GB ({mb:,} MB，十进制)",
-        "{gb:g} GB ({mb:,} MB，十進位)",
-        "{gb:g} GB ({mb:,} MB・10進)",
+        "{gb:g} GB",
+        "{gb:g} GB",
+        "{gb:g} GB",
+        "{gb:g} GB",
+        "{gb:g} GB",
     ),
     "common.split_size_mb": (
-        "{mb:,} MB (십진수)",
-        "{mb:,} MB (decimal)",
-        "{mb:,} MB（十进制）",
-        "{mb:,} MB（十進位）",
-        "{mb:,} MB（10進）",
+        "{mb:,} MB",
+        "{mb:,} MB",
+        "{mb:,} MB",
+        "{mb:,} MB",
+        "{mb:,} MB",
     ),
     "record.split_size_enabled": (
         "{channel_name}: 용량 기준 분할 활성화 ({size}, Hard Cap)",
@@ -2310,11 +2324,11 @@ _CUSTOM_TEXT = {
         "TwitCasting Cookie を削除しました。",
     ),
     "settings.current_split_size": (
-        "현재 분할 설정: 용량 기준 {size} (십진수 Hard Cap)",
-        "Current split setting: size {size} (decimal Hard Cap)",
-        "当前分割设置：按大小 {size}（十进制硬上限）",
-        "目前分割設定：依容量 {size}（十進位硬上限）",
-        "現在の分割設定: 容量 {size}（10進ハードキャップ）",
+        "현재 분할 설정: 용량 기준 {size}",
+        "Current split setting: size {size}",
+        "当前分割设置：按大小 {size}",
+        "目前分割設定：依容量 {size}",
+        "現在の分割設定: 容量 {size}",
     ),
     "settings.current_split_off": (
         "현재 분할 설정: 사용 안 함",
@@ -2394,11 +2408,11 @@ _CUSTOM_TEXT = {
         "有効な容量を入力してください（50 MB ~ 1,000,000 MB / 0.05 GB ~ 1000 GB）。",
     ),
     "settings.split_size_changed": (
-        "용량 기준 분할이 {size} (십진수 Hard Cap)로 변경되었습니다.",
-        "Size splitting updated to {size} (decimal Hard Cap).",
-        "按大小分割已更改为 {size}（十进制硬上限）。",
-        "依容量分割已變更為 {size}（十進位硬上限）。",
-        "容量分割を {size}（10進ハードキャップ）に変更しました。",
+        "용량 기준 분할이 {size}로 변경되었습니다.",
+        "Size splitting updated to {size}.",
+        "按大小分割已更改为 {size}。",
+        "依容量分割已變更為 {size}。",
+        "容量分割を {size} に変更しました。",
     ),
     "settings.no_twitcasting_channels": (
         "등록된 트위캐스 채널이 없습니다.",

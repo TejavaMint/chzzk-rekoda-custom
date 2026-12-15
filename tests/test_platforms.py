@@ -122,6 +122,8 @@ class PlatformAndConfigTests(unittest.TestCase):
 
     def test_default_config_and_cross_platform_channel_normalization(self):
         cfg = normalize_config({})
+        self.assertEqual(cfg["output_format"], "mkv")
+        self.assertEqual(cfg["stream_segment_threads"], 4)
         self.assertEqual(cfg["recording_split_mode"], DEFAULT_RECORDING_SPLIT_MODE)
         self.assertEqual(cfg["recording_split_mode"], "size")
         self.assertEqual(cfg["recording_split_size_mb"], DEFAULT_RECORDING_SPLIT_SIZE_MB)

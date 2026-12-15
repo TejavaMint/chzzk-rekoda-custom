@@ -55,7 +55,7 @@ MIN_RESCAN_INTERVAL_SECONDS = 1
 
 MAX_RESCAN_INTERVAL_SECONDS = 3600
 
-DEFAULT_OUTPUT_FORMAT = "ts"
+DEFAULT_OUTPUT_FORMAT = "mkv"
 
 ALLOWED_OUTPUT_FORMATS = {"ts", "mkv", "webm"}
 
@@ -99,7 +99,7 @@ default_config = {
     "channels": [],
     "delays": {},
     "timeout": DEFAULT_RESCAN_INTERVAL_SECONDS,
-    "stream_segment_threads": 2,
+    "stream_segment_threads": 4,
     "output_format": DEFAULT_OUTPUT_FORMAT,
     "recording_split_mode": DEFAULT_RECORDING_SPLIT_MODE,
     "recording_split_minutes": DEFAULT_RECORDING_SPLIT_MINUTES,
@@ -445,9 +445,28 @@ def format_split_size(size_mb, language=DEFAULT_LANGUAGE):
         return localized_split_size(language, size_mb)
     except ImportError:
         mb = int(size_mb)
-        if mb % 1000 == 0:
-            return f"{mb // 1000} GB ({mb:,} MB)"
+        if mb >= 1000 and mb % 100 == 0:
+            return f"{mb / 1000:g} GB"
         return f"{mb:,} MB"
+
+
+def format_windows_split_size(size_mb):
+    try:
+        from i18n import format_windows_split_size as windows_split_size
+
+        return windows_split_size(size_mb)
+    except ImportError:
+        bytes_val = max(1, int(size_mb)) * 1_000_000
+        gib = 1024 ** 3
+        mib = 1024 ** 2
+        if bytes_val >= gib:
+            value = bytes_val / gib
+            unit = "GB"
+        else:
+            value = bytes_val / mib
+            unit = "MB"
+        formatted = f"{value:.2f}".rstrip("0").rstrip(".")
+        return f"{formatted} {unit}"
 
 
 def normalize_channel_identifier(
@@ -486,7 +505,7 @@ def normalize_config(config, notify=None):
         MAX_RESCAN_INTERVAL_SECONDS,
     )
     config["stream_segment_threads"] = clamp_int(
-        config.get("stream_segment_threads"), 2, 1, 16
+        config.get("stream_segment_threads"), 4, 1, 16
     )
     config["output_format"] = normalize_output_format(config.get("output_format"))
     config["record_previous_hour"] = config.get("record_previous_hour") is True

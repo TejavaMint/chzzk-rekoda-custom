@@ -89,7 +89,7 @@ STREAMLINK_DNS_PATCH_DIR = BASE_DIR / "streamlink_dns_patch"
 DEFAULT_RESCAN_INTERVAL_SECONDS = 60
 MIN_RESCAN_INTERVAL_SECONDS = 1
 MAX_RESCAN_INTERVAL_SECONDS = 3600
-DEFAULT_OUTPUT_FORMAT = "ts"
+DEFAULT_OUTPUT_FORMAT = "mkv"
 SUPPORTED_OUTPUT_FORMATS = {"ts", "mkv", "webm"}
 DEFAULT_RECORDING_SPLIT_MINUTES = 0
 MAX_RECORDING_SPLIT_MINUTES = 10080
@@ -1117,7 +1117,7 @@ async def load_settings() -> (
         max_value=MAX_RESCAN_INTERVAL_SECONDS,
     )
     stream_segment_threads = clamp_int(
-        config.get("stream_segment_threads"), default=2, min_value=1, max_value=16
+        config.get("stream_segment_threads"), default=4, min_value=1, max_value=16
     )
     channels = normalize_channels(config.get("channels", []))
     raw_delays = config.get("delays", {})

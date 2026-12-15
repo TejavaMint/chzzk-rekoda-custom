@@ -7,8 +7,15 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
+import i18n
 import settings
-from config_store import FIXED_OUTPUT_DIR, ConfigStore, default_config
+from config_store import (
+    FIXED_OUTPUT_DIR,
+    ConfigStore,
+    default_config,
+    format_split_size,
+    format_windows_split_size,
+)
 
 
 class CustomCliTests(unittest.TestCase):
@@ -140,6 +147,45 @@ class CustomCliTests(unittest.TestCase):
             loaded["twitcasting_cookies"], {"tc_id": "my_tc_id", "tc_ss": "my_tc_ss"}
         )
         self.assertEqual(loaded["cookies"], {"NID_SES": "", "NID_AUT": ""})
+
+    def test_v101_menu_order_login_label_and_windows_split_display(self):
+        main_menu = i18n.translate("ko", "gui.cli_main_menu")
+        self.assertIn("4. 로그인 설정", main_menu)
+        self.assertNotIn("(치지직 · 트위캐스)", main_menu)
+
+        add_menu = i18n.translate("ko", "gui.cli_add_menu").splitlines()
+        self.assertTrue(add_menu[0].startswith("1. 치지직 채널 이름으로 검색"))
+        self.assertTrue(add_menu[1].startswith("2. 링크/ID로 추가"))
+
+        with patch.object(settings, "choose_channel_by_search", return_value=None) as by_name, patch.object(
+            settings, "choose_channel_by_link_or_id", return_value=None
+        ) as by_link, patch("builtins.input", side_effect=["1", "1", "1", "2", "0"]), patch("builtins.print"):
+            settings.edit_channels()
+        by_name.assert_called_once_with()
+        by_link.assert_called_once_with()
+
+        self.assertEqual(format_windows_split_size(10000), "9.31 GB")
+        self.assertEqual(format_windows_split_size(500), "476.84 MB")
+        self.assertEqual(format_split_size(10000, "ko"), "10 GB")
+
+        printed = []
+        with patch("builtins.input", side_effect=["4", "1", "1", "10", "0"]), patch(
+            "builtins.print", side_effect=lambda *a, **kw: printed.append(" ".join(str(x) for x in a))
+        ):
+            settings.edit_recording()
+        output = "\n".join(printed)
+        self.assertIn("현재 분할 설정: 용량 기준 9.31 GB", output)
+        self.assertNotIn("(10,000 MB, 십진수)", output)
+        self.assertNotIn("(십진수 Hard Cap)", output)
+        self.assertIn("용량 기준 분할이 10 GB로 변경되었습니다.", output)
+        self.assertEqual(
+            i18n.translate("ko", "settings.split_mode_size"),
+            "1. 용량 기준 분할 (십진수 GB / MB, Hard Cap)",
+        )
+        self.assertEqual(
+            i18n.translate("ko", "settings.unit_gb"),
+            "1. GB 단위 입력 (십진수, 예: 10 또는 4.5)",
+        )
 
 
 if __name__ == "__main__":

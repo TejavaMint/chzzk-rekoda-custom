@@ -35,6 +35,7 @@ from config_store import (
     default_config,
     format_split_interval,
     format_split_size,
+    format_windows_split_size,
     normalize_bitrate,
     normalize_channel_identifier,
     normalize_doh_url,
@@ -559,9 +560,9 @@ def edit_channels():
             print(t("gui.cli_add_menu"))
             add_choice = str(input(t("settings.prompt_choice"))).strip()
             if add_choice == "1":
-                selected_channel = choose_channel_by_link_or_id()
-            elif add_choice == "2":
                 selected_channel = choose_channel_by_search()
+            elif add_choice == "2":
+                selected_channel = choose_channel_by_link_or_id()
             elif add_choice == "0":
                 continue
             else:
@@ -669,11 +670,11 @@ def edit_recording():
             print(
                 t(
                     "settings.current_threads",
-                    count=config.get("stream_segment_threads", 2),
+                    count=config.get("stream_segment_threads", 4),
                 )
             )
             print(t("settings.thread_recommendation"))
-            new_threads = clamp_int(input(t("settings.prompt_threads")), 2, 1, 16)
+            new_threads = clamp_int(input(t("settings.prompt_threads")), 4, 1, 16)
             config["stream_segment_threads"] = new_threads
             save_config(config)
             print(t("settings.threads_changed"))
@@ -723,7 +724,7 @@ def edit_recording():
                 print(
                     t(
                         "settings.current_split_size",
-                        size=format_split_size(current_size_mb, current_language()),
+                        size=format_windows_split_size(current_size_mb),
                     )
                 )
             elif current_mode == "time" and current_split > 0:

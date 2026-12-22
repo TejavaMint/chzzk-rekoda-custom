@@ -30,7 +30,12 @@ from config_store import (
     sanitize_channel_password,
     sanitize_cookie,
 )
-from process_utils import console_python, hidden_process_kwargs, terminal_display_mode
+from process_utils import (
+    console_python,
+    hidden_process_kwargs,
+    sanitize_terminal_text,
+    terminal_display_mode,
+)
 from encoding_h264 import build_h264_encoding_args, probe_h264_encoder
 from platforms import (
     PLATFORM_CHZZK,
@@ -111,7 +116,7 @@ UI_LOG_HISTORY_SIZE = 15
 UI_REFRESH_INTERVAL_SECONDS = 1.0
 
 # Global console instance for Rich
-console = Console()
+console = Console(emoji=False)
 
 # Shared data structure for channel progress
 channel_progress: Dict[str, Dict[str, Any]] = {}
@@ -1536,7 +1541,19 @@ def unique_segment_template(
 
 
 def build_stage1_matroska_output_args() -> List[str]:
-    return ["-progress", "pipe:2", "-f", "matroska", "-live", "1", "pipe:1"]
+    return [
+        "-progress",
+        "pipe:2",
+        "-f",
+        "matroska",
+        "-live",
+        "1",
+        "-cluster_size_limit",
+        "2097152",
+        "-cluster_time_limit",
+        "2000",
+        "pipe:1",
+    ]
 
 
 def build_output_args(
@@ -1622,6 +1639,9 @@ def format_size(size_bytes: float) -> str:
 
 def recording_output_size(progress: Dict[str, Any]) -> int:
     """FFmpeg's segment muxer reports total_size=N/A; measure its files."""
+    size_reader = progress.get("size_reader")
+    if callable(size_reader):
+        return max(0, int(size_reader()))
     template = progress.get("segment_template")
     try:
         if not template:
@@ -3310,6 +3330,8 @@ async def record_stream(
                         encoding_args = add_video_filters(
                             encoding_args, [*plan["filters"], *adaptation.filters]
                         )
+                        if adaptation.mode == "upscale" and "-fps_mode:v" not in encoding_args:
+                            encoding_args = ["-fps_mode:v", "vfr", *encoding_args]
                         if is_split_active:
                             output_args = build_stage1_matroska_output_args()
                         else:
@@ -3346,6 +3368,7 @@ async def record_stream(
                         # Initialize channel progress data
                         async with channel_progress_lock:
                             channel_progress[progress_key] = {
+                                "channel_id": channel_id,
                                 "channel_name": channel_name,
                                 "bitrate": "N/A",
                                 "download_speed": "N/A",
@@ -3423,6 +3446,11 @@ async def record_stream(
                                 on_segment_empty=_on_seg_empty,
                             )
                             active_attempt.splitter = splitter
+                            async with channel_progress_lock:
+                                if progress_key in channel_progress:
+                                    channel_progress[progress_key]["size_reader"] = (
+                                        splitter.current_total_disk_bytes
+                                    )
                             assert ffmpeg_process.stdout is not None
                             splitter_task = active_attempt.create_task(
                                 splitter.run(ffmpeg_process.stdout)
@@ -3968,7 +3996,10 @@ async def display_progress(stop_event: asyncio.Event):
             ]
 
             async with channel_progress_lock:
-                progress_snapshot = [dict(value) for value in channel_progress.values()]
+                progress_snapshot = [
+                    {k: v for k, v in value.items() if k != "size_reader"}
+                    for value in channel_progress.values()
+                ]
                 if progress_snapshot:
                     for progress_data in progress_snapshot:
                         # Create a table for each channel
@@ -3977,11 +4008,12 @@ async def display_progress(stop_event: asyncio.Event):
                         for label in column_labels[1:]:
                             table.add_column(label)
 
-                        channel_name = Text(
-                            progress_data.get(
-                                "channel_name", translate(language, "common.unknown")
-                            )
+                        safe_name = sanitize_terminal_text(
+                            progress_data.get("channel_name", ""),
+                            fallback=progress_data.get("channel_id")
+                            or translate(language, "common.unknown"),
                         )
+                        channel_name = Text(safe_name, no_wrap=True, overflow="ellipsis")
 
                         table.add_row(
                             channel_name,
@@ -3993,7 +4025,10 @@ async def display_progress(stop_event: asyncio.Event):
                         )
 
                         # Wrap each channel's table in a panel
-                        panel = Panel(table, title=channel_name)
+                        panel = Panel(
+                            table,
+                            title=Text(safe_name, no_wrap=True, overflow="ellipsis"),
+                        )
                         channel_panels.append(panel)
                 else:
                     # Show a message if no channels are recording
@@ -4019,8 +4054,12 @@ async def display_progress(stop_event: asyncio.Event):
 
             # Update the log panel
             visible_log_lines = max(1, console.size.height // 4 - 2)
+            safe_logs = [
+                sanitize_terminal_text(line)
+                for line in list(log_messages)[-visible_log_lines:]
+            ]
             log_text = Text(
-                "\n".join(list(log_messages)[-visible_log_lines:]),
+                "\n".join(safe_logs),
                 overflow="ellipsis",
                 no_wrap=True,
             )
@@ -4130,7 +4169,7 @@ def run():
                 print(tr("record.continuity_report_failed", error=error), file=sys.stderr)
                 return 1
         with terminal_display_mode() as vt_enabled:
-            console = Console(legacy_windows=False if vt_enabled else None)
+            console = Console(legacy_windows=False if vt_enabled else None, emoji=False)
             result = asyncio.run(main(args.stdin_stop))
     finally:
         if continuity_report is not None:

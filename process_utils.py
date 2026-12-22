@@ -2,8 +2,10 @@
 
 import errno
 import os
+import re
 import subprocess
 import sys
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -99,3 +101,44 @@ def terminal_display_mode():
     finally:
         if restore:
             restore()
+
+
+def sanitize_terminal_text(text: str, fallback: str = "") -> str:
+    """Strip characters whose cell width diverges in legacy Windows consoles."""
+    parts = []
+    for ch in str(text or ""):
+        code = ord(ch)
+        if code == 0x2192:
+            parts.append("->")
+            continue
+        if code == 0x00D7:
+            parts.append("x")
+            continue
+        if code > 0xFFFF:
+            continue
+        if ch in "\r\n\t":
+            parts.append(" ")
+            continue
+        cat = unicodedata.category(ch)
+        if cat in {"Cc", "Cf", "Cs", "Co", "Cn", "Mn", "Mc", "Me", "So"}:
+            continue
+        if unicodedata.east_asian_width(ch) == "A":
+            if ch in {"·", "・"}:
+                parts.append(" ")
+            elif ch in {"—", "–", "―", "─"}:
+                parts.append("-")
+            elif ch in {"‘", "’"}:
+                parts.append("'")
+            elif ch in {"“", "”"}:
+                parts.append('"')
+            elif ch == "…":
+                parts.append("...")
+            continue
+        parts.append(ch)
+    cleaned = re.sub(r"\s+", " ", "".join(parts)).strip()
+    if cleaned:
+        return cleaned
+    if fallback:
+        fb = sanitize_terminal_text(fallback, "")
+        return fb or str(fallback)
+    return ""

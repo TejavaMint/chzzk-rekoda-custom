@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import i18n
 import settings
+from process_utils import sanitize_terminal_text
 from config_store import (
     FIXED_OUTPUT_DIR,
     ConfigStore,
@@ -186,6 +187,14 @@ class CustomCliTests(unittest.TestCase):
             i18n.translate("ko", "settings.unit_gb"),
             "1. GB 단위 입력 (십진수, 예: 10 또는 4.5)",
         )
+
+    def test_sanitize_terminal_text_strips_ambiguous_and_emoji_widths(self):
+        self.assertEqual(sanitize_terminal_text("◆김초나✿𐔌"), "김초나")
+        self.assertEqual(sanitize_terminal_text("김루양🍒🍃"), "김루양")
+        self.assertEqual(sanitize_terminal_text("· ͜· ♡(にこ)"), "(にこ)")
+        self.assertEqual(sanitize_terminal_text("✦✿♡", fallback="c:user123"), "c:user123")
+        self.assertEqual(sanitize_terminal_text("416x234 → 640×360"), "416x234 -> 640x360")
+        self.assertEqual(sanitize_terminal_text("루아리 Ruari"), "루아리 Ruari")
 
 
 if __name__ == "__main__":

@@ -68,8 +68,10 @@ class StreamProbeTests(unittest.TestCase):
         )
         self.assertEqual(ad.mode, "upscale")
         self.assertEqual((ad.target_width, ad.target_height), (640, 360))
-        self.assertEqual(ad.filters, ["scale=640:360:flags=lanczos", "setsar=1"])
+        self.assertEqual(ad.filters, ["scale=640:360:flags=bilinear", "setsar=1"])
         self.assertIsNotNone(ad.override_encoding_args)
+        for token in ("-fps_mode:v", "vfr", "ultrafast", "-threads", "2"):
+            self.assertIn(token, ad.override_encoding_args)
 
         # 256x144 (CHZZK 144p) -> 640x360
         ad144 = decide_video_adaptation(
@@ -123,9 +125,13 @@ class StreamProbeTests(unittest.TestCase):
             False,
         )
         self.assertEqual(ad.mode, "audio_still_image")
-        self.assertIn("color=c=black:s=640x360:r=5", ad.extra_input_args)
+        self.assertIn("color=c=black:s=640x360:r=1", ad.extra_input_args)
         self.assertEqual(ad.map_args, ["-map", "1:v:0", "-map", "0:a:0", "-shortest"])
         self.assertIn("libx264", ad.override_encoding_args)
+        self.assertIn("-g", ad.override_encoding_args)
+        self.assertIn("5", ad.override_encoding_args)
+        self.assertIn("-threads", ad.override_encoding_args)
+        self.assertIn("1", ad.override_encoding_args)
 
 
 if __name__ == "__main__":

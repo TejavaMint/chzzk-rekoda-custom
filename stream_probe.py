@@ -270,7 +270,9 @@ def decide_video_adaptation(
                 "-pix_fmt",
                 "yuv420p",
                 "-g",
-                "15",
+                "5",
+                "-threads",
+                "1",
                 "-c:a",
                 "libopus",
                 "-b:a",
@@ -289,13 +291,15 @@ def decide_video_adaptation(
                 "-pix_fmt",
                 "yuv420p",
                 "-g",
-                "15",
+                "5",
+                "-threads",
+                "1",
                 "-c:a",
                 "copy",
             ]
         return VideoAdaptation(
             mode="audio_still_image",
-            extra_input_args=["-re", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=5"],
+            extra_input_args=["-re", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=1"],
             map_args=["-map", "1:v:0", "-map", "0:a:0", "-shortest"],
             override_encoding_args=encoding,
             target_width=640,
@@ -317,23 +321,27 @@ def decide_video_adaptation(
     factor = max(min_w / w, min_h / h)
     target_w = _even_ceil_scale(w, factor, min_w)
     target_h = _even_ceil_scale(h, factor, min_h)
-    filters = [f"scale={target_w}:{target_h}:flags=lanczos", "setsar=1"]
+    filters = [f"scale={target_w}:{target_h}:flags=bilinear", "setsar=1"]
 
     override_encoding = None
     if not explicit_video_encoding and recording_format != "webm":
         override_encoding = [
+            "-fps_mode:v",
+            "vfr",
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            "ultrafast",
             "-crf",
-            "24",
+            "25",
             "-maxrate",
             "1500k",
             "-bufsize",
             "3000k",
             "-pix_fmt",
             "yuv420p",
+            "-threads",
+            "2",
             "-c:a",
             "copy",
         ]

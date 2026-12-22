@@ -302,6 +302,8 @@ class MatroskaSegmentSplitter:
         self._segment_start_ms: Optional[int] = None
 
         self._finalizer_tasks: List[asyncio.Task] = []
+        self._completed_disk_bytes: int = 0
+        self._closing_part_paths: set[Path] = set()
         self._result = SplitterResult()
         self._closed = False
 
@@ -400,6 +402,7 @@ class MatroskaSegmentSplitter:
                     await self.on_segment_empty(part_path)
                 return
 
+            self._completed_disk_bytes += size
             if returncode == 0:
                 destination = final_path
                 if destination.exists():
@@ -420,6 +423,8 @@ class MatroskaSegmentSplitter:
                     await self.on_segment_incomplete(part_path, returncode)
         except Exception:
             self._result.had_error = True
+        finally:
+            self._closing_part_paths.discard(part_path)
 
     def _close_current_segment_async(self) -> None:
         if self._current_proc is None:
@@ -435,6 +440,7 @@ class MatroskaSegmentSplitter:
         if proc.stdin is not None and not proc.stdin.is_closing():
             proc.stdin.close()
         if part_path is not None and final_path is not None:
+            self._closing_part_paths.add(part_path)
             task = asyncio.create_task(
                 self._finalize_segment(proc, stderr_task, part_path, final_path)
             )
@@ -447,6 +453,13 @@ class MatroskaSegmentSplitter:
             return self._current_part_path.stat().st_size
         except OSError:
             return 0
+
+    def current_total_disk_bytes(self) -> int:
+        total = self._completed_disk_bytes + self._current_disk_bytes()
+        for path in list(self._closing_part_paths):
+            with contextlib.suppress(OSError):
+                total += path.stat().st_size
+        return total
 
     def _should_rotate(
         self, next_cluster_bytes: int, next_cluster_ms: Optional[int]

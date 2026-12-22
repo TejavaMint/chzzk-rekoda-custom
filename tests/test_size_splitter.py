@@ -176,6 +176,9 @@ class SizeSplitterAsyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(final_path.exists())
                 self.assertFalse(final_path.name.endswith(".part"))
                 self.assertFalse((out_dir / f"{final_path.name}.part").exists())
+            total_bytes = sum(seg.stat().st_size for seg in result.saved_segments)
+            self.assertGreater(total_bytes, 0)
+            self.assertEqual(splitter.current_total_disk_bytes(), total_bytes)
 
     async def test_splitter_rotates_on_time_interval_with_part_files(self):
         ebml = _ebml_element(size_splitter.EBML_HEADER_ID, b"\x42\x86\x81\x01")
@@ -213,6 +216,9 @@ class SizeSplitterAsyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(final_path.exists())
                 self.assertFalse(final_path.name.endswith(".part"))
                 self.assertFalse((out_dir / f"{final_path.name}.part").exists())
+            total_bytes = sum(seg.stat().st_size for seg in result.saved_segments)
+            self.assertGreater(total_bytes, 0)
+            self.assertEqual(splitter.current_total_disk_bytes(), total_bytes)
 
     async def test_splitter_keeps_part_extension_on_remuxer_error(self):
         ebml = _ebml_element(size_splitter.EBML_HEADER_ID, b"\x42\x86\x81\x01")

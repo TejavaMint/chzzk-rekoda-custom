@@ -672,12 +672,12 @@ class DeliveryTests(unittest.TestCase):
         self.cdn.statuses['/primary/1080p/1.m4v'] = 503
         result = self.read(self.stream([(self.cdn.url("primary"), False),
                                        (self.cdn.url("backup"), True)]))
-        self.assertEqual(result, INITIALIZATION + MEDIA[0])
-        self.assertIn("boundary", [e["kind"] for e in self.events()])
-        self.assertNotIn("gap", [e["kind"] for e in self.events()])
-        boundary = next(e for e in self.events() if e["kind"] == "boundary")
-        self.assertEqual(boundary["resume_from"],
-                         (START + timedelta(seconds=4)).isoformat())
+        self.assertEqual(result, INITIALIZATION + MEDIA[0] + MEDIA[2] + MEDIA[3])
+        self.assertFalse(any(e["kind"] == "boundary" for e in self.events()))
+        gap = next(e for e in self.events() if e["kind"] == "gap")
+        self.assertEqual(gap["reason"], "segment_unavailable")
+        self.assertEqual(gap["from"], (START + timedelta(seconds=4)).isoformat())
+        self.assertEqual(gap["to"], (START + timedelta(seconds=8)).isoformat())
 
     def test_no_dates_disallow_cross_manifest_recovery(self):
         self.cdn.playlist("primary", dated=False)
@@ -685,7 +685,8 @@ class DeliveryTests(unittest.TestCase):
         self.cdn.statuses['/primary/1080p/1.m4v'] = 503
         self.assertEqual(self.read(self.stream([(self.cdn.url("primary"), False),
                                                (self.cdn.url("backup"), True)])),
-                         INITIALIZATION + MEDIA[0])
+                         INITIALIZATION + MEDIA[0] + MEDIA[2] + MEDIA[3])
+        self.assertEqual(self.cdn.hits['/backup/1080p/1.m4v'], 0)
 
     def test_map_change_emits_resume_boundary(self):
         self.cdn.playlist("primary", changed_map=2)

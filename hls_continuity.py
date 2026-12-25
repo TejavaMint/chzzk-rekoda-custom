@@ -1383,7 +1383,7 @@ class ChzzkContinuityWriter(HLSStreamWriter):
                     self.output_target = segment
                 if self.media_buffer is not None:
                     self.media_buffer.note_pending(segment.date)
-                self.queue(segment, self.executor.submit(self.fetch, segment))
+                self.queue(segment, self.executor.submit(self.fetch, segment, _from_queue=True))
 
     def _queue_get(self):
         item = super()._queue_get()
@@ -1617,7 +1617,7 @@ class ChzzkContinuityWriter(HLSStreamWriter):
             for future in futures.values():
                 future.cancel()
 
-    def fetch(self, target):
+    def fetch(self, target, _from_queue=False):
         def following():
             return (self.media_buffer is not None and self.buffer_writable and target.date is not None
                     and self.output_target is not None and target is not self.output_target
@@ -1632,7 +1632,12 @@ class ChzzkContinuityWriter(HLSStreamWriter):
                 continue
             used = self.media_buffer.used if self.media_buffer else 0
             fetched = self._fetch(target)
-            result = self.preserve(fetched) if following() else fetched
+            skip_buffer = (
+                _from_queue
+                and self.output_target is not None
+                and target is self.output_target
+            )
+            result = fetched if skip_buffer else self.preserve(fetched)
             if isinstance(result, BufferedDownload) or not following():
                 return result
             # A full store must not turn queued completed tasks into large

@@ -3,7 +3,10 @@
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -13,8 +16,82 @@ from pathlib import Path
 
 BUFFER_SECONDS = 120.0
 BUFFER_BYTES = 256 * 1024 * 1024
+LEGACY_BUFFER_DIR_PREFIX = ".chzzk-buffer-"
 OWNED_NAME = re.compile(r"[0-9a-f]{64}\.(?:json|bin)|[0-9a-f]{32}\.part")
-_RETRY_WINERRORS = {5, 32, 33}
+_RETRY_WINERRORS = {5, 32, 33, 145}
+
+
+def buffer_dir_prefix(instance_root) -> str:
+    """Return an instance-scoped temp buffer prefix so separate installs don't collide."""
+    tag = hashlib.sha256(str(Path(instance_root).resolve()).encode("utf-8")).hexdigest()[:8]
+    return f"{LEGACY_BUFFER_DIR_PREFIX}{tag}-"
+
+
+def cleanup_buffer_directory(directory) -> None:
+    """Clean up a TemporaryDirectory with transient Windows file-lock retries."""
+    _retry_fs_op(directory.cleanup, attempts=4, base_delay=0.05)
+
+
+def _is_owned_buffer_dir(path: Path) -> bool:
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return False
+        for child in path.iterdir():
+            if child.is_symlink() or not child.is_file():
+                return False
+            if not OWNED_NAME.fullmatch(child.name):
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_stale_buffer_dirs(instance_root, legacy_dirs=(), temp_dir=None) -> int:
+    """Remove orphaned MediaBuffer temp directories left by previous runs."""
+    temp_root = (
+        Path(temp_dir).resolve()
+        if temp_dir is not None
+        else Path(tempfile.gettempdir()).resolve()
+    )
+    targets = [(temp_root, buffer_dir_prefix(instance_root))]
+    seen_roots = {temp_root}
+    for raw_dir in legacy_dirs:
+        if not raw_dir:
+            continue
+        try:
+            resolved = Path(raw_dir).resolve()
+        except OSError:
+            continue
+        if resolved in seen_roots:
+            continue
+        seen_roots.add(resolved)
+        targets.append((resolved, LEGACY_BUFFER_DIR_PREFIX))
+
+    removed = 0
+    for root, prefix in targets:
+        if not root.is_dir():
+            continue
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if not entry.name.startswith(prefix):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    candidate = Path(entry.path)
+                    if not _is_owned_buffer_dir(candidate):
+                        continue
+                    try:
+                        _retry_fs_op(shutil.rmtree, candidate, attempts=4, base_delay=0.05)
+                        removed += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return removed
 
 
 def _retry_fs_op(func, *args, attempts=4, base_delay=0.03, **kwargs):

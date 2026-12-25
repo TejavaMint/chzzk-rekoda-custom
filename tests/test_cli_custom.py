@@ -20,7 +20,12 @@ from config_store import (
     normalize_log_level,
     update_channel_name,
 )
-from recording_buffer import _retry_fs_op
+from recording_buffer import (
+    _retry_fs_op,
+    buffer_dir_prefix,
+    cleanup_buffer_directory,
+    cleanup_stale_buffer_dirs,
+)
 
 
 class CustomCliTests(unittest.TestCase):
@@ -343,6 +348,77 @@ class CustomCliTests(unittest.TestCase):
             )
         self.assertEqual(chzzk_ch["name"], "최종치직")
         mock_logger.warning.assert_called_once()
+
+    def test_v106_buffer_dir_prefix_and_stale_cleanup_safety(self):
+        root = Path(self.tmp.name)
+        dir_a = root / "install_a"
+        dir_b = root / "install_b"
+        fake_temp = root / "fake_temp"
+        fake_legacy = root / "fake_legacy"
+        for d in (dir_a, dir_b, fake_temp, fake_legacy):
+            d.mkdir(parents=True, exist_ok=True)
+
+        prefix_a = buffer_dir_prefix(dir_a)
+        prefix_b = buffer_dir_prefix(dir_b)
+        self.assertTrue(prefix_a.startswith(".chzzk-buffer-"))
+        self.assertTrue(prefix_b.startswith(".chzzk-buffer-"))
+        self.assertNotEqual(prefix_a, prefix_b)
+
+        # Temp dir cases
+        t_empty = fake_temp / f"{prefix_a}111"
+        t_empty.mkdir()
+        t_owned = fake_temp / f"{prefix_a}222"
+        t_owned.mkdir()
+        (t_owned / ("a" * 64 + ".bin")).write_bytes(b"media")
+        (t_owned / ("a" * 64 + ".json")).write_text("{}", encoding="utf-8")
+        (t_owned / ("b" * 32 + ".part")).write_bytes(b"part")
+        t_foreign_file = fake_temp / f"{prefix_a}keep"
+        t_foreign_file.mkdir()
+        (t_foreign_file / "notes.txt").write_text("keep", encoding="utf-8")
+        t_other_install = fake_temp / f"{prefix_b}333"
+        t_other_install.mkdir()
+
+        # Legacy output_dir cases
+        l_owned = fake_legacy / ".chzzk-buffer-old123"
+        l_owned.mkdir()
+        (l_owned / ("c" * 32 + ".part")).write_bytes(b"part")
+        l_foreign = fake_legacy / ".chzzk-buffer-foreign"
+        l_foreign.mkdir()
+        (l_foreign / "video.mkv").write_bytes(b"keep")
+        l_normal = fake_legacy / "subdir"
+        l_normal.mkdir()
+
+        removed = cleanup_stale_buffer_dirs(
+            dir_a, legacy_dirs=[fake_legacy], temp_dir=fake_temp
+        )
+        self.assertEqual(removed, 3)
+        self.assertFalse(t_empty.exists())
+        self.assertFalse(t_owned.exists())
+        self.assertFalse(l_owned.exists())
+        self.assertTrue(t_foreign_file.exists())
+        self.assertTrue(t_other_install.exists())
+        self.assertTrue(l_foreign.exists())
+        self.assertTrue(l_normal.exists())
+
+        # cleanup_buffer_directory retries transient PermissionError
+        calls = []
+
+        class FlakyTempDir:
+            def cleanup(self):
+                calls.append(1)
+                if len(calls) < 3:
+                    raise PermissionError("locked")
+
+        with patch("recording_buffer.time.sleep") as mock_sleep:
+            cleanup_buffer_directory(FlakyTempDir())
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            self.assertNotEqual(
+                i18n.translate(lang, "record.stale_buffers_cleaned", count=3),
+                "record.stale_buffers_cleaned",
+            )
 
 
 if __name__ == "__main__":

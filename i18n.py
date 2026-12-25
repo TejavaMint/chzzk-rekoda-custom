@@ -1948,6 +1948,7 @@ _CONTINUITY_TEXT = {
     "continuity_reason_broadcast_ended": ("방송 종료", "broadcast ended", "直播已结束", "直播已結束", "配信終了"),
     "channel_name_updated": ("{old_name} -> {new_name}: 스트리머 채널명 변경이 감지되어 설정에 반영했습니다.", "Channel name updated: {old_name} -> {new_name} (saved to config).", "检测到频道名称变更，已更新并保存：{old_name} -> {new_name}。", "偵測到頻道名稱變更，已更新並儲存：{old_name} -> {new_name}。", "チャンネル名の変更を検出し設定へ反映しました: {old_name} -> {new_name}"),
     "channel_name_save_failed": ("{channel_name}: 변경된 채널명을 config.json에 저장하지 못했습니다 ({error}). 현재 녹화에는 새 이름을 그대로 사용합니다.", "{channel_name}: failed to save updated channel name to config.json ({error}); continuing recording with the new name.", "{channel_name}：无法将变更后的频道名保存到 config.json（{error}），本次录制仍将使用新名称。", "{channel_name}：無法將變更後的頻道名稱儲存至 config.json（{error}），本次錄製仍將使用新名稱。", "{channel_name}: 変更後のチャンネル名を config.json に保存できませんでした ({error})。今回の録画は新しい名前で続行します。"),
+    "stale_buffers_cleaned": ("이전 실행에서 남은 임시 버퍼 폴더 {count}개를 정리했습니다.", "Cleaned up {count} stale temporary buffer folder(s) from previous runs.", "已清理上次运行遗留的 {count} 个临时缓冲文件夹。", "已清理上次執行遺留的 {count} 個暫存緩衝資料夾。", "前回の実行で残った一時バッファフォルダーを{count}件整理しました。"),
 }
 for _key, _texts in _CONTINUITY_TEXT.items():
     for _language, _text in zip(SUPPORTED_LANGUAGES, _texts, strict=True):

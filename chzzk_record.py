@@ -67,6 +67,11 @@ from recording_options import (
     normalize_split_size_mb,
     quality_plan,
 )
+from recording_buffer import (
+    buffer_dir_prefix,
+    cleanup_buffer_directory,
+    cleanup_stale_buffer_dirs,
+)
 from recording_continuity import EVENT_PREFIX, RecordingContinuity, parse_event
 from size_splitter import MatroskaSegmentSplitter
 from stream_probe import (
@@ -2842,7 +2847,7 @@ async def record_stream(
                             if status == "CLOSE":
                                 if media_buffer_directory is not None:
                                     try:
-                                        await asyncio.to_thread(media_buffer_directory.cleanup)
+                                        await asyncio.to_thread(cleanup_buffer_directory, media_buffer_directory)
                                     except OSError:
                                         logger.warning(tr('record.buffer_cleanup_failed', channel_name=channel_name))
                                     media_buffer_directory = None
@@ -2956,14 +2961,14 @@ async def record_stream(
                     if platform_name == PLATFORM_CHZZK:
                         if media_buffer_directory is not None and media_buffer_live_id != current_live_id:
                             try:
-                                await asyncio.to_thread(media_buffer_directory.cleanup)
+                                await asyncio.to_thread(cleanup_buffer_directory, media_buffer_directory)
                             except OSError:
                                 logger.warning(tr('record.buffer_cleanup_failed', channel_name=channel_name))
                             media_buffer_directory = None
                         if media_buffer_directory is None:
                             try:
                                 media_buffer_directory = tempfile.TemporaryDirectory(
-                                    prefix='.chzzk-buffer-', dir=output_dir)
+                                    prefix=buffer_dir_prefix(BASE_DIR))
                                 media_buffer_live_id = current_live_id
                             except OSError:
                                 logger.warning(tr('record.buffer_unavailable', channel_name=channel_name))
@@ -3933,7 +3938,7 @@ async def record_stream(
             await active_attempt.cleanup()
         if media_buffer_directory is not None:
             try:
-                await asyncio.to_thread(media_buffer_directory.cleanup)
+                await asyncio.to_thread(cleanup_buffer_directory, media_buffer_directory)
             except OSError:
                 logger.warning(tr('record.buffer_cleanup_failed', channel_name=channel_name))
         if recording_started and temp_output_path and temp_output_path.exists():
@@ -4228,6 +4233,17 @@ async def display_progress(stop_event: asyncio.Event):
 
 async def main(stdin_stop: bool = False, no_tui: bool = False) -> int:
     setup_logger(no_tui=no_tui)
+    legacy_dirs = {FIXED_OUTPUT_DIR}
+    raw_channels = load_config_sync().get("channels", [])
+    if isinstance(raw_channels, list):
+        for ch in raw_channels:
+            if isinstance(ch, dict) and ch.get("output_dir"):
+                legacy_dirs.add(str(ch["output_dir"]))
+    removed_buffers = await asyncio.to_thread(
+        cleanup_stale_buffer_dirs, BASE_DIR, legacy_dirs
+    )
+    if removed_buffers > 0:
+        logger.info(tr("record.stale_buffers_cleaned", count=removed_buffers))
     resolver = install_internal_dns_resolver()
     if not stdin_stop:
         print(tr("record.startup_banner"))

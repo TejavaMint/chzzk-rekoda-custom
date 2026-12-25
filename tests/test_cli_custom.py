@@ -18,6 +18,7 @@ from config_store import (
     format_windows_split_size,
     normalize_config,
     normalize_log_level,
+    update_channel_name,
 )
 from recording_buffer import _retry_fs_op
 
@@ -251,6 +252,97 @@ class CustomCliTests(unittest.TestCase):
         self.assertEqual([p.mode for p in sorted(paths, key=lambda p: p.sort_key(False))], ["llhls", "hls"])
         self.assertEqual([p.mode for p in sorted(paths, key=lambda p: p.sort_key(True))], ["hls", "llhls"])
         self.assertEqual([p.mode for p in sorted(paths, key=lambda p: p.priority)], ["llhls", "hls"])
+
+    def test_v105_update_channel_name_persists_both_platforms_safely(self):
+        chzzk_id = "a" * 32
+        cfg = normalize_config({
+            "channels": [
+                {"platform": "chzzk", "id": chzzk_id, "name": "구치직"},
+                {"platform": "twitcasting", "id": "c:oldtc", "name": "구트위캐스", "password": "pw123"},
+            ]
+        })
+        self.store.save(cfg)
+
+        self.assertTrue(update_channel_name("chzzk", chzzk_id, "새치직\n\t ", self.config_path))
+        self.assertTrue(update_channel_name("twitcasting", "c:oldtc", "새트위캐스", self.config_path))
+        self.assertFalse(update_channel_name("chzzk", chzzk_id, "새치직", self.config_path))
+        self.assertFalse(update_channel_name("chzzk", chzzk_id, "   \n", self.config_path))
+        self.assertFalse(update_channel_name("chzzk", "b" * 32, "없는채널", self.config_path))
+        missing = Path(self.tmp.name) / "nonexistent.json"
+        self.assertFalse(update_channel_name("chzzk", chzzk_id, "안써짐", missing))
+        self.assertFalse(missing.exists())
+
+        reloaded = self.store.load()
+        chzzk, tc = reloaded["channels"]
+        self.assertEqual(chzzk["name"], "새치직")
+        self.assertEqual(tc["name"], "새트위캐스")
+        self.assertEqual(tc["password"], "pw123")
+
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            for key in ("record.channel_name_updated", "record.channel_name_save_failed"):
+                self.assertNotEqual(
+                    i18n.translate(lang, key, old_name="a", new_name="b", channel_name="b", error="e"),
+                    key,
+                )
+
+    def test_v105_sync_live_channel_name_updates_memory_and_config(self):
+        import asyncio
+        from unittest.mock import Mock
+
+        try:
+            import chzzk_record as recorder
+        except ModuleNotFoundError:
+            self.skipTest("recorder dependencies not installed in this environment")
+
+        chzzk_id = "c" * 32
+        cfg = normalize_config({
+            "channels": [
+                {"platform": "chzzk", "id": chzzk_id, "name": "기존치직"},
+                {"platform": "twitcasting", "id": "c:user", "name": "기존트캐"},
+            ]
+        })
+        self.store.save(cfg)
+
+        chzzk_ch = {"platform": "chzzk", "id": chzzk_id, "name": "기존치직"}
+        tc_ch = {"platform": "twitcasting", "id": "c:user", "name": "기존트캐"}
+        mock_logger = Mock()
+
+        with patch.object(recorder, "CONFIG_FILE_PATH", self.config_path), \
+                patch.object(recorder, "logger", mock_logger):
+            self.assertEqual(
+                asyncio.run(recorder.sync_live_channel_name("chzzk", chzzk_ch, {"channel": {"channelName": "새치직"}})),
+                "새치직",
+            )
+            self.assertEqual(chzzk_ch["name"], "새치직")
+            self.assertEqual(
+                asyncio.run(recorder.sync_live_channel_name("twitcasting", tc_ch, {"channelName": "새트위캐스"})),
+                "새트위캐스",
+            )
+            self.assertEqual(tc_ch["name"], "새트위캐스")
+            # Missing / empty name must keep existing name
+            self.assertEqual(
+                asyncio.run(recorder.sync_live_channel_name("chzzk", chzzk_ch, {"liveId": 99, "liveTitle": "no name"})),
+                "새치직",
+            )
+            self.assertEqual(
+                asyncio.run(recorder.sync_live_channel_name("twitcasting", tc_ch, {"channelName": "  "})),
+                "새트위캐스",
+            )
+
+        reloaded = self.store.load()
+        self.assertEqual(reloaded["channels"][0]["name"], "새치직")
+        self.assertEqual(reloaded["channels"][1]["name"], "새트위캐스")
+
+        # Persistence failure must not raise or block recording
+        with patch.object(recorder, "CONFIG_FILE_PATH", self.config_path), \
+                patch.object(recorder, "logger", mock_logger), \
+                patch.object(recorder, "update_channel_name", side_effect=OSError("locked")):
+            self.assertEqual(
+                asyncio.run(recorder.sync_live_channel_name("chzzk", chzzk_ch, {"channel": {"channelName": "최종치직"}})),
+                "최종치직",
+            )
+        self.assertEqual(chzzk_ch["name"], "최종치직")
+        mock_logger.warning.assert_called_once()
 
 
 if __name__ == "__main__":

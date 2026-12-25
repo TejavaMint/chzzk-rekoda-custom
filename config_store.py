@@ -915,3 +915,32 @@ class ConfigStore:
             self.revision = self._revision()
             config.clear()
             config.update(candidate)
+
+
+def update_channel_name(platform_name, channel_id, new_name, path=None) -> bool:
+    """Persist an updated channel display name safely under config.json.lock."""
+    cleaned = CONTROL_CHARS.sub("", str(new_name or "")).strip()
+    if not cleaned:
+        return False
+    target_path = Path(path or globals()["config_file_path"]).resolve()
+    if not target_path.is_file():
+        return False
+    target_platform = str(platform_name or "chzzk").strip().lower()
+    target_id = str(channel_id or "").strip()
+    with FileLock(target_path.with_name(target_path.name + ".lock")):
+        with open(target_path, "r", encoding="utf-8") as f:
+            raw_config = json.load(f)
+        if not isinstance(raw_config, dict):
+            return False
+        config = normalize_config(raw_config)
+        for channel in config["channels"]:
+            if (
+                channel.get("platform") == target_platform
+                and channel.get("id") == target_id
+            ):
+                if channel.get("name") == cleaned:
+                    return False
+                channel["name"] = cleaned
+                save_config(config, target_path)
+                return True
+    return False

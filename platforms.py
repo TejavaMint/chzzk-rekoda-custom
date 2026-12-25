@@ -138,6 +138,7 @@ def _extract_meta_content(html_text, prop):
 def parse_twitcasting_page_metadata(html_text, fallback_name=""):
     """Extract display name, deduplicated title, and secret-word status."""
     display_name = ""
+    display_name_found = False
     for pattern in (
         r'class=["\'][^"\']*\btw-user-nav2?-name\b[^"\']*["\'][^>]*>([^<]+)',
         r"<title>\s*(.*?)\s*\(@[^)]+\)",
@@ -147,6 +148,7 @@ def parse_twitcasting_page_metadata(html_text, fallback_name=""):
             cleaned = html.unescape(CONTROL_CHARS.sub("", match.group(1))).strip()
             if cleaned:
                 display_name = cleaned
+                display_name_found = True
                 break
     if not display_name:
         display_name = str(fallback_name or "").strip()
@@ -169,6 +171,7 @@ def parse_twitcasting_page_metadata(html_text, fallback_name=""):
     )
     return {
         "display_name": display_name,
+        "display_name_found": display_name_found,
         "title": title,
         "password_required": password_required,
     }
@@ -266,6 +269,7 @@ async def get_twitcasting_live_info(channel, tc_cookies, session):
     )
 
     title = ""
+    channel_name = ""
     password_required = False
     try:
         page_headers = {
@@ -284,12 +288,15 @@ async def get_twitcasting_live_info(channel, tc_cookies, session):
                 )
                 title = meta["title"]
                 password_required = meta["password_required"]
+                if meta.get("display_name_found"):
+                    channel_name = meta["display_name"]
     except Exception:
         pass
 
     return "OPEN", {
         "liveId": live_id,
         "liveTitle": title,
+        "channelName": channel_name,
         "passwordRequired": password_required,
         "hasStreams": has_streams,
     }

@@ -1946,6 +1946,8 @@ _CONTINUITY_TEXT = {
     "continuity_reason_segment_unavailable": ("필요한 조각을 복구하지 못함", "required segment could not be recovered", "无法恢复所需片段", "無法復原所需片段", "必要なセグメントの復旧失敗"),
     "continuity_reason_output_stalled": ("미디어 출력의 장시간 무진행", "media output stopped advancing", "媒体输出长时间没有进展", "媒體輸出長時間沒有進展", "メディア出力の停止"),
     "continuity_reason_broadcast_ended": ("방송 종료", "broadcast ended", "直播已结束", "直播已結束", "配信終了"),
+    "channel_name_updated": ("{old_name} -> {new_name}: 스트리머 채널명 변경이 감지되어 설정에 반영했습니다.", "Channel name updated: {old_name} -> {new_name} (saved to config).", "检测到频道名称变更，已更新并保存：{old_name} -> {new_name}。", "偵測到頻道名稱變更，已更新並儲存：{old_name} -> {new_name}。", "チャンネル名の変更を検出し設定へ反映しました: {old_name} -> {new_name}"),
+    "channel_name_save_failed": ("{channel_name}: 변경된 채널명을 config.json에 저장하지 못했습니다 ({error}). 현재 녹화에는 새 이름을 그대로 사용합니다.", "{channel_name}: failed to save updated channel name to config.json ({error}); continuing recording with the new name.", "{channel_name}：无法将变更后的频道名保存到 config.json（{error}），本次录制仍将使用新名称。", "{channel_name}：無法將變更後的頻道名稱儲存至 config.json（{error}），本次錄製仍將使用新名稱。", "{channel_name}: 変更後のチャンネル名を config.json に保存できませんでした ({error})。今回の録画は新しい名前で続行します。"),
 }
 for _key, _texts in _CONTINUITY_TEXT.items():
     for _language, _text in zip(SUPPORTED_LANGUAGES, _texts, strict=True):

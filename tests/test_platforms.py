@@ -72,6 +72,7 @@ class PlatformAndConfigTests(unittest.TestCase):
         """
         meta_dup = parse_twitcasting_page_metadata(html_dup, fallback_name="c:uru")
         self.assertEqual(meta_dup["display_name"], "羽瑠 うるみ")
+        self.assertTrue(meta_dup["display_name_found"])
         self.assertEqual(meta_dup["title"], "")
         self.assertFalse(meta_dup["password_required"])
 
@@ -85,8 +86,13 @@ class PlatformAndConfigTests(unittest.TestCase):
         """
         meta_secret = parse_twitcasting_page_metadata(html_secret)
         self.assertEqual(meta_secret["display_name"], "テスト配信者")
+        self.assertTrue(meta_secret["display_name_found"])
         self.assertEqual(meta_secret["title"], "深夜の秘密ラジオ & 雑談")
         self.assertTrue(meta_secret["password_required"])
+
+        meta_fallback = parse_twitcasting_page_metadata("<html><body></body></html>", fallback_name="c:fallback")
+        self.assertEqual(meta_fallback["display_name"], "c:fallback")
+        self.assertFalse(meta_fallback["display_name_found"])
 
     def test_build_base_output_name_adds_platform_tags_and_sanitizes_colon(self):
         self.assertEqual(

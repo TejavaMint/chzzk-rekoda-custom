@@ -26,13 +26,16 @@ import aiohttp
 import orjson
 
 from config_store import (
+    CONTROL_CHARS,
     FIXED_OUTPUT_DIR,
     TWITCASTING_COOKIE_NAMES,
+    ConfigError,
     is_valid_channel_id,
     normalize_h264_settings,
     normalize_log_level,
     sanitize_channel_password,
     sanitize_cookie,
+    update_channel_name,
 )
 from process_utils import (
     console_python,
@@ -153,6 +156,61 @@ def load_config_sync() -> Dict[str, Any]:
         except Exception:
             pass
     return {}
+
+
+def extract_live_channel_name(platform_name: str, live_info: Dict[str, Any]) -> str:
+    if not isinstance(live_info, dict):
+        return ""
+    if platform_name == PLATFORM_TWITCASTING:
+        raw = live_info.get("channelName")
+    else:
+        channel_obj = live_info.get("channel")
+        raw = (
+            channel_obj.get("channelName")
+            if isinstance(channel_obj, dict)
+            else live_info.get("channelName")
+        )
+    if not isinstance(raw, str):
+        return ""
+    return CONTROL_CHARS.sub("", raw).strip()
+
+
+async def sync_live_channel_name(
+    platform_name: str, channel: Dict[str, Any], live_info: Dict[str, Any]
+) -> str:
+    global config_cache_signature
+    current_name = str(channel.get("name") or "")
+    fetched_name = extract_live_channel_name(platform_name, live_info)
+    if not fetched_name or fetched_name == current_name:
+        return current_name
+    channel["name"] = fetched_name
+    logger.info(
+        tr(
+            "record.channel_name_updated",
+            old_name=current_name or str(channel.get("id", "")),
+            new_name=fetched_name,
+        )
+    )
+    try:
+        saved = await asyncio.to_thread(
+            update_channel_name,
+            platform_name,
+            str(channel.get("id", "")),
+            fetched_name,
+            CONFIG_FILE_PATH,
+        )
+        if saved:
+            async with config_cache_lock:
+                config_cache_signature = None
+    except (ConfigError, OSError, ValueError) as error:
+        logger.warning(
+            tr(
+                "record.channel_name_save_failed",
+                channel_name=fetched_name,
+                error=error,
+            )
+        )
+    return fetched_name
 
 
 def get_log_enabled() -> bool:
@@ -2706,6 +2764,10 @@ async def record_stream(
                                         channel.get("quality_settings")
                                         or quality_settings
                                     )
+                                if current_tc_live_id != last_tc_live_id:
+                                    channel_name = await sync_live_channel_name(
+                                        platform_name, channel, live_info
+                                    )
                                 last_tc_live_id = current_tc_live_id
                                 plan = {"stream": "best", "filters": []}
                                 break
@@ -2749,6 +2811,10 @@ async def record_stream(
                                     )
                                     quality_settings = normalize_quality(
                                         channel.get("quality_settings") or quality_settings
+                                    )
+                                if live_info.get("liveId") != continuity.live_id:
+                                    channel_name = await sync_live_channel_name(
+                                        platform_name, channel, live_info
                                     )
                                 try:
                                     plan = await prepare_recording_quality(

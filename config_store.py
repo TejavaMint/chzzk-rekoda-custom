@@ -59,6 +59,10 @@ DEFAULT_OUTPUT_FORMAT = "mkv"
 
 ALLOWED_OUTPUT_FORMATS = {"ts", "mkv", "webm"}
 
+DEFAULT_LOG_LEVEL = "INFO"
+
+ALLOWED_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+
 FIXED_OUTPUT_DIR = (
     r"C:\liverecord" if sys.platform == "win32" else str(Path.home() / "liverecord")
 )
@@ -122,6 +126,9 @@ default_config = {
         "preset": "8",
     },
     "log_enabled": True,
+    "log_level": DEFAULT_LOG_LEVEL,
+    "prefer_standard_hls": False,
+    "no_tui": False,
     "cookies": {"NID_SES": "", "NID_AUT": ""},
     "twitcasting_cookies": {"tc_id": "", "tc_ss": ""},
     "dns_settings": {
@@ -469,6 +476,11 @@ def format_windows_split_size(size_mb):
         return f"{formatted} {unit}"
 
 
+def normalize_log_level(value, default=DEFAULT_LOG_LEVEL):
+    level = str(value or default).strip().upper()
+    return level if level in ALLOWED_LOG_LEVELS else default
+
+
 def normalize_channel_identifier(
     value,
     fallback_index,
@@ -509,6 +521,9 @@ def normalize_config(config, notify=None):
     )
     config["output_format"] = normalize_output_format(config.get("output_format"))
     config["record_previous_hour"] = config.get("record_previous_hour") is True
+    config["log_level"] = normalize_log_level(config.get("log_level"))
+    config["prefer_standard_hls"] = config.get("prefer_standard_hls") is True
+    config["no_tui"] = config.get("no_tui") is True
     legacy_split_hours = config.pop("recording_split_hours", None)
     split_minutes = config.get("recording_split_minutes")
     if legacy_split_hours is not None and split_minutes in (

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from bisect import bisect_right
 from collections import OrderedDict
 from concurrent.futures import CancelledError, ThreadPoolExecutor, TimeoutError
@@ -137,10 +138,14 @@ class SourcePath:
     cdn: str = "unknown"
     probe: bool = False
 
+    def sort_key(self, prefer_standard_hls=False):
+        mode_rank = (self.mode != "hls") if prefer_standard_hls else (self.mode != "llhls")
+        return ({"korean": 0, "unknown": 1, "akamai": 2}[self.cdn],
+                self.history, mode_rank)
+
     @property
     def priority(self):
-        return ({"korean": 0, "unknown": 1, "akamai": 2}[self.cdn],
-                self.history, self.mode != "llhls")
+        return self.sort_key(False)
 
 
 def source_path(value):
@@ -336,11 +341,13 @@ class ContinuitySource:
     """Small manifest pool refreshed from the API, with serialized discovery."""
 
     def __init__(self, stream, provider, live_id, paths, lookback=0, resume=None,
-                 time_machine_active=None, mode="hls", cdn=None):
+                 time_machine_active=None, mode="hls", cdn=None,
+                 prefer_standard_hls=False):
         self.stream = stream
         self.session = stream.session
         self.provider = provider
         self.live_id = live_id
+        self.prefer_standard_hls = bool(prefer_standard_hls)
         self.rendition = quality_from_url(stream._url) or stream.name or "unknown"
         self.lookback = lookback
         self.resume = resume
@@ -591,7 +598,7 @@ class ContinuitySource:
         if not force and time.monotonic() - self.last_discovery < API_REFRESH_INTERVAL:
             return
         self.last_discovery = time.monotonic()
-        pending = sorted(self.paths, key=lambda p: p.priority)
+        pending = sorted(self.paths, key=lambda p: p.sort_key(self.prefer_standard_hls))
         tried = set()
         while pending and len(tried) < 32:
             path = pending.pop(0)
@@ -608,7 +615,7 @@ class ContinuitySource:
             except Unavailable as error:
                 if error.status in (401, 403):
                     pending = sorted([p for p in self.paths if p.url not in tried],
-                                     key=lambda p: p.priority)
+                                     key=lambda p: p.sort_key(self.prefer_standard_hls))
                 continue
 
     def candidates(self, refresh=False, group=None):
@@ -616,7 +623,7 @@ class ContinuitySource:
                      time.monotonic() - self.last_refresh >= RECOVERY_REFRESH_INTERVAL)
         result = []
         seen = set()
-        for path in sorted(self.paths, key=lambda p: p.priority):
+        for path in sorted(self.paths, key=lambda p: p.sort_key(self.prefer_standard_hls)):
             if group == "korean" and path.cdn == "akamai":
                 continue
             if group == "akamai" and path.cdn != "akamai":
@@ -634,6 +641,7 @@ class ContinuitySource:
 
     def remember(self, manifest, playlist):
         located = [self.locate(s, manifest, playlist) for s in playlist.segments]
+        playlist._located_segments = located
         with self.lock:
             for item in located:
                 key = (manifest.url, item.num, timestamp(item.date), item.discontinuity_id)
@@ -648,6 +656,7 @@ class ContinuitySource:
                 self.catalog.popitem(last=False)
         if self.writer and self.writer.capture_thread is not None:
             self.writer.capture_playlist(manifest, playlist)
+        return located
 
     def retained_candidates(self, group=None):
         with self.lock:
@@ -668,12 +677,12 @@ class ContinuitySource:
         if isinstance(segment, LocatedSegment):
             return segment
         playlist = playlist or manifest.playlist
-        parts = getattr(playlist, "part_groups", {}).get(segment.num, ())
+        parts = tuple(getattr(playlist, "part_groups", {}).get(segment.num, ()))
         sequence = getattr(playlist, "discontinuity_sequence", None)
         if sequence is not None:
             sequence += bisect_right(playlist.discontinuities, segment.num)
-        return LocatedSegment(copy.deepcopy(segment), manifest, self.live_id, self.rendition,
-                              copy.deepcopy(parts), sequence)
+        return LocatedSegment(copy.copy(segment), manifest, self.live_id, self.rendition,
+                              parts, sequence)
 
     @staticmethod
     def matches(left, right):
@@ -777,7 +786,17 @@ class ChzzkContinuityWorker(HLSStreamWorker):
                 playlist = source.playlist(manifest, force=self.writer.capture_thread is None,
                                            blocking=last is not None and self.writer.capture_thread is None)
                 self.writer.prefetch_parts(manifest, playlist)
-                segments = [source.locate(s, manifest, playlist) for s in playlist.segments]
+                cached_located = getattr(playlist, "_located_segments", None)
+                segments = (
+                    list(cached_located)
+                    if cached_located is not None
+                    else [source.locate(s, manifest, playlist) for s in playlist.segments]
+                )
+                if self.writer.live_edge_jump.is_set():
+                    self.writer.live_edge_jump.clear()
+                    if not manifest.history and not playlist.is_endlist:
+                        live_window = max(3, min(5, int(self.live_edge or 3)))
+                        segments = segments[-live_window:]
                 if last is None:
                     resume = source.resume
                     if resume and resume["live_id"] == source.live_id and resume["rendition"] == source.rendition:
@@ -918,6 +937,10 @@ class ChzzkContinuityWriter(HLSStreamWriter):
         self.stop_requested = threading.Event()
         self.buffer_warning = False
         self.buffer_writable = True
+        self.buffer_error_streak = 0
+        self._pending_gap_reason = None
+        self._gap_deadline_expired = False
+        self.live_edge_jump = threading.Event()
         self.owned_buffer = None
         self.media_buffer = None
         try:
@@ -975,7 +998,9 @@ class ChzzkContinuityWriter(HLSStreamWriter):
         try:
             self.media_buffer.remove(row['key'])
         except OSError:
-            self.buffer_failed(disable=True)
+            self.buffer_error_streak += 1
+            self.buffer_failed(disable=self.buffer_error_streak >= 3)
+            return
         self.buffer_failed()
 
     def preserve(self, result):
@@ -988,6 +1013,7 @@ class ChzzkContinuityWriter(HLSStreamWriter):
                         cdn=item.manifest.cdn, mode=result.mode)
         try:
             row = self.media_buffer.store(metadata, result.initialization, result.media)
+            self.buffer_error_streak = 0
             return BufferedDownload(item, self.media_buffer, row, result.mode)
         except BufferFull as error:
             if self.source.recovering:
@@ -995,7 +1021,8 @@ class ChzzkContinuityWriter(HLSStreamWriter):
                     'buffer_skipped' if error.reason == 'already_output' else 'buffer_full',
                     timestamp(item.date), buffer_reason=error.reason)
         except (OSError, ValueError):
-            self.buffer_failed(disable=True)
+            self.buffer_error_streak += 1
+            self.buffer_failed(disable=self.buffer_error_streak >= 3)
         return result
 
     def start_capture(self, at=None):
@@ -1114,7 +1141,9 @@ class ChzzkContinuityWriter(HLSStreamWriter):
             unique.setdefault((item.date, item.duration, item.discontinuity_id, item.uri,
                                item.manifest.cdn, item.manifest.mode), item)
         available = list(unique.values())
-        available.sort(key=lambda s: (s.date, s.manifest.cdn == "akamai", s.manifest.mode != "llhls"))
+        available.sort(key=lambda s: (s.date, s.manifest.cdn == "akamai",
+                                      (s.manifest.mode != "hls") if source.prefer_standard_hls
+                                      else (s.manifest.mode != "llhls")))
         exact = [s for s in available if abs((s.date - cutoff).total_seconds()) <= TIME_TOLERANCE]
         pending = "recovery_deadline" in resume
         expired = pending and time.monotonic() >= source.recovery_limit()
@@ -1123,9 +1152,21 @@ class ChzzkContinuityWriter(HLSStreamWriter):
             return []
         if pending and not expired and not exact:
             return []
-        # After the shared deadline, probe each candidate once; never start a
-        # fresh 90-second retry for a position already known to be unavailable.
-        attempts = available if expired or not pending else exact
+        # After the shared deadline (or after_gap restart), check exact matches
+        # first and otherwise jump near the live edge (latest 3~5 non-history
+        # segments) so we stop chasing expired window tails.
+        if expired or not pending:
+            if exact:
+                attempts = exact + [s for s in available if s not in exact]
+            else:
+                live_window = max(3, min(5, int(getattr(self.reader.worker, "live_edge", 3) or 3)))
+                live_only = [s for s in available if not s.manifest.history]
+                pool = live_only if live_only else available
+                # Preserve exact resume ordering for small/finite windows; jump to
+                # the latest window once the playlist exceeds the live window.
+                attempts = pool[-live_window:] if len(pool) > live_window else pool
+        else:
+            attempts = exact
         for target in attempts:
             try:
                 result = self.buffered_download(target)
@@ -1191,7 +1232,7 @@ class ChzzkContinuityWriter(HLSStreamWriter):
 
         def paths():
             return sorted((p for p in source.paths if p.cdn == "akamai" and not p.history),
-                          key=lambda p: p.priority)
+                          key=lambda p: p.sort_key(source.prefer_standard_hls))
 
         pending = paths()
         if not pending:
@@ -1290,8 +1331,16 @@ class ChzzkContinuityWriter(HLSStreamWriter):
             # sharing it cannot starve the pool with queued dependencies.
             data = future.result(timeout=self.timeout) if future else self.part_bytes(part)
             chunks.append(data)
-        if len({hashlib.sha256(data).digest() for data in chunks}) != len(chunks):
-            raise Unavailable("Duplicate partial media", category="invalid_media")
+        seen_parts = {}
+        for data in chunks:
+            fp = (len(data), zlib.crc32(data) & 0xFFFFFFFF)
+            previous_chunks = seen_parts.get(fp)
+            if previous_chunks is not None:
+                if any(prev == data for prev in previous_chunks):
+                    raise Unavailable("Duplicate partial media", category="invalid_media")
+                previous_chunks.append(data)
+            else:
+                seen_parts[fp] = [data]
         data = b"".join(chunks)
         validate_media(data)
         return data
@@ -1382,11 +1431,13 @@ class ChzzkContinuityWriter(HLSStreamWriter):
             if byterange.offset is None:
                 raise Unavailable("Implicit byte range unsupported")
             headers["Range"] = f"bytes={byterange.offset}-{byterange.offset + byterange.range - 1}"
-        budget = min(2, self.timeout) if getattr(self.local, 'capture', False) else self.timeout
+        is_capture = bool(getattr(self.local, 'capture', False))
+        budget = min(2, self.timeout) if is_capture else self.timeout
+        read_timeout = min(2, budget) if is_capture else min(5, budget)
         deadline = time.monotonic() + budget
         try:
             with self.session.http.get(
-                uri, headers=headers, stream=True, timeout=(min(5, budget), min(2, budget)),
+                uri, headers=headers, stream=True, timeout=(min(5, budget), read_timeout),
                 retries=0, exception=StreamError, **params,
             ) as response:
                 response.raise_for_status()
@@ -1580,7 +1631,8 @@ class ChzzkContinuityWriter(HLSStreamWriter):
                 self.source.stop.wait(0.1)
                 continue
             used = self.media_buffer.used if self.media_buffer else 0
-            result = self.preserve(self._fetch(target))
+            fetched = self._fetch(target)
+            result = self.preserve(fetched) if following() else fetched
             if isinstance(result, BufferedDownload) or not following():
                 return result
             # A full store must not turn queued completed tasks into large
@@ -1768,6 +1820,12 @@ class ChzzkContinuityWriter(HLSStreamWriter):
             if (target.date - cutoff).total_seconds() > TIME_TOLERANCE:
                 self.source.emit("gap", reason="resume_unavailable",
                                  **{"from": timestamp(cutoff), "to": timestamp(target.date)})
+        elif self.previous is not None and self.previous.end and target.date:
+            if (target.date - self.previous.end).total_seconds() > TIME_TOLERANCE:
+                self.source.emit("gap", reason=self._pending_gap_reason or "interval_unavailable",
+                                 **{"from": timestamp(self.previous.end), "to": timestamp(target.date)})
+        self._pending_gap_reason = None
+        self._gap_deadline_expired = False
         self.source.emit("checkpoint", **{"from": timestamp(target.date), "to": timestamp(target.end)})
         self.previous = target
         if self.media_buffer and target.end:
@@ -1806,30 +1864,37 @@ class ChzzkContinuityWriter(HLSStreamWriter):
                     return
                 missing = target.num != previous.num + 1
             if missing:
-                self.source.emit("recovery_started", at=timestamp(previous.end))
-                self.source.recovering = True
-                deadline = self.source.recovery_limit()
-                refresh = False
-                while not self.source.stop.is_set():
-                    try:
-                        chain = self.repair_chain(self.previous, target, refresh, deadline)
-                        for segment in chain:
-                            if not self.deliver(segment, self.fetch(segment)):
-                                return
-                            deadline = self.source.recovery_limit()
-                        break
-                    except BroadcastEnded:
-                        self.fail(self.previous, target, "broadcast_ended")
-                        return
-                    except BroadcastChanged:
-                        self.boundary(None, "broadcast_changed")
-                        return
-                    except Unavailable:
-                        if time.monotonic() >= deadline:
-                            self.fail(self.previous, target, "interval_unavailable")
+                if self._gap_deadline_expired:
+                    if self._pending_gap_reason is None:
+                        self._pending_gap_reason = "interval_unavailable"
+                else:
+                    self.source.emit("recovery_started", at=timestamp(previous.end))
+                    self.source.recovering = True
+                    deadline = self.source.recovery_limit()
+                    refresh = False
+                    while not self.source.stop.is_set():
+                        try:
+                            chain = self.repair_chain(self.previous, target, refresh, deadline)
+                            for segment in chain:
+                                if not self.deliver(segment, self.fetch(segment)):
+                                    return
+                                deadline = self.source.recovery_limit()
+                            break
+                        except BroadcastEnded:
+                            self.fail(self.previous, target, "broadcast_ended")
                             return
-                        refresh = True
-                        self.source.stop.wait(1)
+                        except BroadcastChanged:
+                            self.boundary(None, "broadcast_changed")
+                            return
+                        except Unavailable:
+                            if time.monotonic() >= deadline:
+                                # Continue recording in the same file; _deliver emits the gap.
+                                self._pending_gap_reason = "interval_unavailable"
+                                self._gap_deadline_expired = True
+                                self.live_edge_jump.set()
+                                break
+                            refresh = True
+                            self.source.stop.wait(1)
         if not self.source.stop.is_set():
             self.deliver(target, result)
 
@@ -1871,6 +1936,14 @@ class ChzzkContinuityWriter(HLSStreamWriter):
                         self.boundary(None, "broadcast_changed")
                         return
                     except Exception:
+                        if (self.previous is not None
+                                and not self.source.ended
+                                and not self.source.changed
+                                and not self.source.stop.is_set()):
+                            self._pending_gap_reason = "segment_unavailable"
+                            self._gap_deadline_expired = True
+                            self.live_edge_jump.set()
+                            break
                         self.fail(self.previous, segment, "segment_unavailable", missing_next=True)
                         return
         finally:

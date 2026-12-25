@@ -44,9 +44,51 @@ jobs:
       - name: Run unit tests
         run: uv run --no-sync python -m unittest discover -s tests -v
 
+  build-native-windows:
+    name: Build Windows Rust native modules
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python dependencies
+        run: uv sync
+
+      - name: Build chzzk-native.exe and rust_media_validator
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = "$PWD\native\target"
+          cargo +stable build --release --locked --manifest-path native/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path native/bin | Out-Null
+          Copy-Item -Force native/target/release/chzzk-native.exe native/bin/chzzk-native.exe
+          uv run --no-sync python scripts/install_rust.py --build-media
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --no-sync python -c "import glob, sys; from native_backend import native_executable, native_media_validator; exe = native_executable(); val = native_media_validator(); pyds = glob.glob('native/bin/rust_media_validator*.pyd'); print('exe:', exe, 'val:', val, 'pyds:', pyds); sys.exit(0 if exe and val and pyds else 1)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows native binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-bin
+          path: |
+            native/bin/chzzk-native.exe
+            native/bin/rust_media_validator*.pyd
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Package CLI release ZIP
-    needs: test
+    needs: [test, build-native-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -55,6 +97,12 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+
+      - name: Download Windows native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: native-windows-bin
+          path: native-windows-bin
 
       - name: Build clean CLI distribution ZIP
         env:
@@ -77,6 +125,11 @@ jobs:
              "$STAGE"/
           cp -r plugin scripts native streamlink_dns_patch "$STAGE"/
           rm -rf "$STAGE"/native/target "$STAGE"/native/bin/.keep
+          mkdir -p "$STAGE"/native/bin
+          cp -f native-windows-bin/chzzk-native.exe "$STAGE"/native/bin/
+          cp -f native-windows-bin/rust_media_validator*.pyd "$STAGE"/native/bin/
+          test -f "$STAGE"/native/bin/chzzk-native.exe
+          ls -la "$STAGE"/native/bin/rust_media_validator*.pyd
           find "$STAGE" -name "__pycache__" -type d -exec rm -rf {} +
           find "$STAGE" -name "*.pyc" -delete
           zip -r "$ZIP_NAME" "$STAGE"

@@ -641,22 +641,24 @@ class DeliveryTests(unittest.TestCase):
     def test_unrecoverable_gap_stops_before_future_media(self):
         self.cdn.playlist("primary", indices=(0, 2, 3))
         result = self.read(self.stream())
-        self.assertEqual(result, INITIALIZATION + MEDIA[0])
-        self.assertNotIn("gap", [e["kind"] for e in self.events()])
-        boundary = next(e for e in self.events() if e["kind"] == "boundary")
-        self.assertEqual(boundary["resume_from"],
-                         (START + timedelta(seconds=4)).isoformat())
-        self.assertTrue(boundary["after_gap"])
+        self.assertEqual(result, INITIALIZATION + MEDIA[0] + MEDIA[2] + MEDIA[3])
+        self.assertFalse(any(e["kind"] == "boundary" for e in self.events()))
+        gap = next(e for e in self.events() if e["kind"] == "gap")
+        self.assertEqual(gap["reason"], "interval_unavailable")
+        self.assertEqual(gap["from"], (START + timedelta(seconds=4)).isoformat())
+        self.assertEqual(gap["to"], (START + timedelta(seconds=8)).isoformat())
 
     def test_partial_repair_preserves_prefix_without_duplicate_on_retry(self):
         self.cdn.playlist("primary", indices=(0, 3))
         self.cdn.playlist("history", indices=(0, 1, 3))
         result = self.read(self.stream([(self.cdn.url("primary"), False),
                                        (self.cdn.url("history"), True)]))
-        self.assertEqual(result, INITIALIZATION + MEDIA[0] + MEDIA[1])
-        boundary = next(e for e in self.events() if e["kind"] == "boundary")
-        self.assertEqual(boundary["resume_from"], (START + timedelta(seconds=8)).isoformat())
-        self.assertFalse(any(e["kind"] == "gap" for e in self.events()))
+        self.assertEqual(result, INITIALIZATION + MEDIA[0] + MEDIA[1] + MEDIA[3])
+        self.assertFalse(any(e["kind"] == "boundary" for e in self.events()))
+        gap = next(e for e in self.events() if e["kind"] == "gap")
+        self.assertEqual(gap["reason"], "interval_unavailable")
+        self.assertEqual(gap["from"], (START + timedelta(seconds=8)).isoformat())
+        self.assertEqual(gap["to"], (START + timedelta(seconds=12)).isoformat())
 
     def test_broadcast_end_drains_already_queued_media(self):
         self.cdn.playlist("primary")
@@ -869,11 +871,11 @@ class DeliveryTests(unittest.TestCase):
                       **{"from": (START + timedelta(seconds=4)).isoformat()})
         self.assertEqual(self.read(self.stream([(self.cdn.url("primary"), False),
                                                (self.cdn.url("history"), True)], resume=resume)),
-                         INITIALIZATION + MEDIA[2] + MEDIA[3])
+                         INITIALIZATION + MEDIA[3])
         gap = next(e for e in self.events() if e["kind"] == "gap")
         self.assertEqual(gap["reason"], "resume_unavailable")
         self.assertEqual(gap["from"], (START + timedelta(seconds=4)).isoformat())
-        self.assertEqual(gap["to"], (START + timedelta(seconds=8)).isoformat())
+        self.assertEqual(gap["to"], (START + timedelta(seconds=12)).isoformat())
 
     def test_strict_boundary_resume_does_not_silently_skip_expired_position(self):
         self.cdn.playlist("primary", indices=(2, 3))
@@ -2021,9 +2023,10 @@ class RecorderIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 cdn.responses[path] = [live] * 4 + [complete]
             stop = asyncio.Event()
             commands = []
+            single_file_gap = mode in {"gap", "buffer_gap", "failed_segment"}
 
             async def live_info(*_):
-                if len(commands) >= 2:
+                if len(commands) >= (1 if single_file_gap else 2):
                     stop.set()
                     return "CLOSE", {}
                 return "OPEN", {"liveId": 1, "liveTitle": "test recording"}
@@ -2096,12 +2099,14 @@ finally:
             self.assertEqual(summary["gap_count"], 0 if summary["passed"] else 1)
             self.assertEqual(summary["unresolved_count"], 0)
             outputs = sorted(Path(directory).glob("*.ts"))
-            self.assertEqual(len(outputs), 2, (list(Path(directory).iterdir()),
-                                               diagnostic_logger.mock_calls))
+            expected_files = 1 if single_file_gap else 2
+            self.assertEqual(len(outputs), expected_files, (list(Path(directory).iterdir()),
+                                                            diagnostic_logger.mock_calls))
             self.assertFalse(list(Path(directory).glob("*.part")))
             self.assertFalse(list(Path(directory).glob('.chzzk-buffer-*')))
-            self.assertEqual(commands[0][commands[0].index('--chzzk-buffer-dir') + 1],
-                             commands[1][commands[1].index('--chzzk-buffer-dir') + 1])
+            if not single_file_gap:
+                self.assertEqual(commands[0][commands[0].index('--chzzk-buffer-dir') + 1],
+                                 commands[1][commands[1].index('--chzzk-buffer-dir') + 1])
             if mode == 'buffer_gap':
                 self.assertAlmostEqual(summary['gap_seconds'], 250 / 60, places=4)
             frame_counts = []
@@ -2127,7 +2132,8 @@ finally:
                                               if p["codec_type"] == kind and "pts_time" in p)
                 offset_seconds += count / 60
             intact = mode in {"discontinuity", "stall"}
-            self.assertEqual(sorted(frame_counts), [500, 500] if intact else [250, 500])
+            expected_frames = [750] if single_file_gap else ([500, 500] if intact else [250, 500])
+            self.assertEqual(sorted(frame_counts), expected_frames)
             if intact:
                 self.assertEqual(sum(frame_counts), 1000)
             source = json.loads(subprocess.check_output([
@@ -2136,16 +2142,19 @@ finally:
             ], timeout=10))
             expected_audio = int(source["streams"][0]["nb_read_frames"]) * (1 if intact else 0.75)
             self.assertLessEqual(abs(sum(audio_counts) - expected_audio), 2 if intact else 3)
-            for kind, limit in (("video", 0.04), ("audio", 0.06)):
-                pts = sorted(packet_times[kind])
-                self.assertLess(max(b - a for a, b in zip(pts, pts[1:])), limit)
-            self.assertEqual([c[c.index("--chzzk-start-lookback") + 1] for c in commands], ["3600", "0"])
-            self.assertIn("--chzzk-resume", commands[1])
-            if mode == "discontinuity":
-                self.assertIn("1080p60_alt", commands[0])
-                self.assertIn("1080p60", commands[1])
-            if mode != "discontinuity":
-                self.assertTrue(json.loads(commands[1][commands[1].index("--chzzk-resume") + 1])["after_gap"])
+            if not single_file_gap:
+                for kind, limit in (("video", 0.04), ("audio", 0.06)):
+                    pts = sorted(packet_times[kind])
+                    self.assertLess(max(b - a for a, b in zip(pts, pts[1:])), limit)
+                self.assertEqual([c[c.index("--chzzk-start-lookback") + 1] for c in commands], ["3600", "0"])
+                self.assertIn("--chzzk-resume", commands[1])
+                if mode == "discontinuity":
+                    self.assertIn("1080p60_alt", commands[0])
+                    self.assertIn("1080p60", commands[1])
+                if mode != "discontinuity":
+                    self.assertTrue(json.loads(commands[1][commands[1].index("--chzzk-resume") + 1])["after_gap"])
+            else:
+                self.assertEqual(commands[0][commands[0].index("--chzzk-start-lookback") + 1], "3600")
             if not intact:
                 self.assertTrue(any("복구하지 못했습니다" in str(call)
                                     for call in diagnostic_logger.warning.call_args_list))

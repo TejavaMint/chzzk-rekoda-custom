@@ -5,6 +5,7 @@ import json
 import math
 import re
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,21 @@ from pathlib import Path
 BUFFER_SECONDS = 120.0
 BUFFER_BYTES = 256 * 1024 * 1024
 OWNED_NAME = re.compile(r"[0-9a-f]{64}\.(?:json|bin)|[0-9a-f]{32}\.part")
+_RETRY_WINERRORS = {5, 32, 33}
+
+
+def _retry_fs_op(func, *args, attempts=4, base_delay=0.03, **kwargs):
+    """Retry transient Windows file-lock errors (AV/indexer contention)."""
+    for attempt in range(attempts):
+        try:
+            return func(*args, **kwargs)
+        except OSError as error:
+            retryable = isinstance(error, PermissionError) or (
+                getattr(error, "winerror", None) in _RETRY_WINERRORS
+            )
+            if not retryable or attempt + 1 >= attempts:
+                raise
+            time.sleep(base_delay * (2 ** attempt))
 
 
 def _media_digest(initialization, media):
@@ -162,14 +178,14 @@ class MediaBuffer:
                     output.write(media)
                 with meta_part.open('xb') as output:
                     output.write(encoded)
-                part.replace(self.root / (key + '.bin'))
-                meta_part.replace(self.root / (key + '.json'))
+                _retry_fs_op(part.replace, self.root / (key + '.bin'))
+                _retry_fs_op(meta_part.replace, self.root / (key + '.json'))
                 self.rows[key] = row
                 return row
             except OSError:
                 self.used -= reservation
                 for path in (part, meta_part, self.root / (key + '.bin'), self.root / (key + '.json')):
-                    path.unlink(missing_ok=True)
+                    _retry_fs_op(path.unlink, missing_ok=True)
                 raise
 
     def load(self, row):
@@ -194,7 +210,7 @@ class MediaBuffer:
                 path = self.root / (key + suffix)
                 try:
                     size = path.stat().st_size
-                    path.unlink()
+                    _retry_fs_op(path.unlink)
                     self.used = max(0, self.used - size)
                     self.byte_full = False
                 except FileNotFoundError:

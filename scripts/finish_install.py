@@ -20,7 +20,13 @@ def main():
         store = ConfigStore()
         config = store.load()
         language = config["language"]
-        configure_rust(language, root=BASE_DIR)
+        native_bin = BASE_DIR / "native" / "bin" / (
+            "chzzk-native.exe" if sys.platform == "win32" else "chzzk-native"
+        )
+        if native_bin.is_file():
+            (BASE_DIR / "native" / ".disabled").unlink(missing_ok=True)
+        else:
+            configure_rust(language, root=BASE_DIR)
         return subprocess.call(
             [console_python(), str(BASE_DIR / "settings.py")], cwd=BASE_DIR
         )

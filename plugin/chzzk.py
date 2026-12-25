@@ -60,18 +60,21 @@ class ChzzkHLSStream(HLSStream):
                  live_id=0, source_paths=(), start_lookback=0, resume=None,
                  time_machine_active=None,
                  source_mode="hls", source_cdn=None, buffer_dir=None, stop_file=None,
+                 prefer_standard_hls=False,
                  **kwargs) -> None:
         super().__init__(session, url, *args, **kwargs)
         self._url = url
         self._channel_id = channel_id
         self.buffer_dir = buffer_dir
         self.stop_file = stop_file
+        self.prefer_standard_hls = bool(prefer_standard_hls)
         self._api = ChzzkAPI(session)
         self.continuity = ContinuitySource(
             self, self._source_snapshot, live_id, source_paths,
             lookback=start_lookback, resume=resume,
             time_machine_active=time_machine_active,
             mode=source_mode, cdn=source_cdn,
+            prefer_standard_hls=self.prefer_standard_hls,
         )
 
     def _source_snapshot(self):
@@ -85,7 +88,7 @@ class ChzzkHLSStream(HLSStream):
             raise Unavailable("Media unavailable or unauthorized")
         if membership == "MEMBER_ONLY" and not has_auth_cookies(self.session):
             raise Unavailable("Authentication required")
-        return live_id, source_paths(media), data[8]
+        return live_id, source_paths(media, prefer_standard_hls=self.prefer_standard_hls), data[8]
 
     @property
     def url(self) -> str:
@@ -93,7 +96,7 @@ class ChzzkHLSStream(HLSStream):
         return self._url
 
 
-def source_paths(media):
+def source_paths(media, prefer_standard_hls: bool = False):
     """Keep advertised sources and probe the known Akamai hostname mapping."""
     paths = []
     for item in media:
@@ -127,7 +130,7 @@ def source_paths(media):
             url = parsed._replace(netloc="livecloud.akamaized.net").geturl()
             if not any(p.url == url and p.mode == path.mode for p in paths):
                 paths.append(SourcePath(url, False, path.mode, "akamai", probe=True))
-    return sorted(dict.fromkeys(paths), key=lambda p: p.priority)
+    return sorted(dict.fromkeys(paths), key=lambda p: p.sort_key(prefer_standard_hls))
 
 
 def resume_option(value):
@@ -269,6 +272,7 @@ class ChzzkAPI:
 @pluginargument("resume", type=resume_option, default=None)
 @pluginargument("buffer-dir", type=str, default=None)
 @pluginargument("stop-file", type=str, default=None)
+@pluginargument("prefer-standard-hls", action="store_true", default=False)
 class Chzzk(Plugin):
     """
     Plugin for Chzzk live streams.
@@ -329,7 +333,8 @@ class Chzzk(Plugin):
             log.error(f"This stream is {'for adults only' if adult else 'unavailable'}")
             return None
 
-        paths = source_paths(media)
+        prefer_standard_hls = bool(self.get_option("prefer-standard-hls"))
+        paths = source_paths(media, prefer_standard_hls=prefer_standard_hls)
         resume = self.get_option("resume")
         # Resolve the preferred CDN first. A standby query must not delay a
         # usable domestic stream or replace its rendition with the last result.
@@ -349,6 +354,7 @@ class Chzzk(Plugin):
                         resume=resume,
                         buffer_dir=self.get_option("buffer-dir"),
                         stop_file=self.get_option("stop-file"),
+                        prefer_standard_hls=prefer_standard_hls,
                         time_machine_active=data[8],
                     )
                 except (StreamError, ValueError):

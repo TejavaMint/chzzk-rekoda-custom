@@ -16,7 +16,10 @@ from config_store import (
     default_config,
     format_split_size,
     format_windows_split_size,
+    normalize_config,
+    normalize_log_level,
 )
+from recording_buffer import _retry_fs_op
 
 
 class CustomCliTests(unittest.TestCase):
@@ -195,6 +198,59 @@ class CustomCliTests(unittest.TestCase):
         self.assertEqual(sanitize_terminal_text("✦✿♡", fallback="c:user123"), "c:user123")
         self.assertEqual(sanitize_terminal_text("416x234 → 640×360"), "416x234 -> 640x360")
         self.assertEqual(sanitize_terminal_text("루아리 Ruari"), "루아리 Ruari")
+
+    def test_v104_config_defaults_and_normalization(self):
+        cfg = normalize_config({})
+        self.assertEqual(cfg["log_level"], "INFO")
+        self.assertFalse(cfg["prefer_standard_hls"])
+        self.assertFalse(cfg["no_tui"])
+
+        custom = normalize_config({
+            "log_level": "debug",
+            "prefer_standard_hls": True,
+            "no_tui": True,
+        })
+        self.assertEqual(custom["log_level"], "DEBUG")
+        self.assertTrue(custom["prefer_standard_hls"])
+        self.assertTrue(custom["no_tui"])
+
+        self.assertEqual(normalize_log_level("invalid"), "INFO")
+        self.assertEqual(normalize_log_level("warning"), "WARNING")
+
+    def test_v104_retry_fs_op_retries_permission_error(self):
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError("locked")
+            return "ok"
+
+        with patch("recording_buffer.time.sleep") as mock_sleep:
+            self.assertEqual(_retry_fs_op(flaky, attempts=4, base_delay=0.01), "ok")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+
+        def always_locked():
+            raise PermissionError("still locked")
+
+        with patch("recording_buffer.time.sleep"):
+            with self.assertRaises(PermissionError):
+                _retry_fs_op(always_locked, attempts=2, base_delay=0.01)
+
+    def test_v104_source_path_sort_key_prefer_standard_hls(self):
+        try:
+            from hls_continuity import SourcePath
+        except ModuleNotFoundError:
+            self.skipTest("streamlink/pycryptodome not installed in this environment")
+
+        paths = [
+            SourcePath("https://livecloud.pstatic.net/llhls.m3u8", False, "llhls", "korean"),
+            SourcePath("https://livecloud.pstatic.net/hls.m3u8", False, "hls", "korean"),
+        ]
+        self.assertEqual([p.mode for p in sorted(paths, key=lambda p: p.sort_key(False))], ["llhls", "hls"])
+        self.assertEqual([p.mode for p in sorted(paths, key=lambda p: p.sort_key(True))], ["hls", "llhls"])
+        self.assertEqual([p.mode for p in sorted(paths, key=lambda p: p.priority)], ["llhls", "hls"])
 
 
 if __name__ == "__main__":

@@ -1,10 +1,13 @@
 import asyncio
+import atexit
 import collections
 import contextlib
 import hashlib
 import logging
+from logging.handlers import QueueHandler as StdQueueHandler, QueueListener, RotatingFileHandler
 import os
 import platform
+import queue
 import re
 import shutil
 import signal
@@ -27,6 +30,7 @@ from config_store import (
     TWITCASTING_COOKIE_NAMES,
     is_valid_channel_id,
     normalize_h264_settings,
+    normalize_log_level,
     sanitize_channel_password,
     sanitize_cookie,
 )
@@ -113,7 +117,9 @@ PIPE_DRAIN_TIMEOUT_SECONDS = 10
 ENCODER_PROBE_TESTSRC = "testsrc2=size=640x480:rate=1"
 MAX_UI_LOG_MESSAGES = 1000
 UI_LOG_HISTORY_SIZE = 15
-UI_REFRESH_INTERVAL_SECONDS = 1.0
+UI_REFRESH_INTERVAL_SECONDS = 2.0
+LOG_FILE_MAX_BYTES = 50 * 1024 * 1024
+LOG_FILE_BACKUP_COUNT = 3
 
 # Global console instance for Rich
 console = Console(emoji=False)
@@ -151,6 +157,15 @@ def load_config_sync() -> Dict[str, Any]:
 
 def get_log_enabled() -> bool:
     return bool(load_config_sync().get("log_enabled", True))
+
+
+def get_log_level() -> int:
+    level_name = normalize_log_level(load_config_sync().get("log_level", "INFO"))
+    return getattr(logging, level_name, logging.INFO)
+
+
+def get_no_tui() -> bool:
+    return load_config_sync().get("no_tui") is True
 
 
 def get_language_sync() -> str:
@@ -218,16 +233,43 @@ class QueueHandler(logging.Handler):
             pass
 
 
+_FFMPEG_PROGRESS_LINE_RE = re.compile(
+    r"ffmpeg\s+(?:stdout|stderr)\s+\[[^\]]+\]:\s*"
+    r"(?:frame|fps|bitrate|total_size|out_time(?:_us|_ms)?|dup_frames|drop_frames|speed|progress|stream_\d+_\d+_q)\s*=",
+    re.IGNORECASE,
+)
+_FFMPEG_KEEP_KEYWORDS = (
+    "error", "fail", "corrupt", "invalid", "broken", "pipe", "warning", "fatal",
+)
+
+
 # Logger setup
 class FfmpegStderrFilter(logging.Filter):
     def filter(self, record):
         msg = record.getMessage()
         if "ffmpeg stderr" in msg and "Invalid DTS" in msg:
             return False
+        if _FFMPEG_PROGRESS_LINE_RE.search(msg):
+            lowered = msg.lower()
+            if not any(keyword in lowered for keyword in _FFMPEG_KEEP_KEYWORDS):
+                return False
         return True
 
 
-def setup_logger() -> logging.Logger:
+_file_log_listener: Optional[QueueListener] = None
+
+
+def stop_file_log_listener() -> None:
+    global _file_log_listener
+    listener = _file_log_listener
+    _file_log_listener = None
+    if listener is not None:
+        with contextlib.suppress(Exception):
+            listener.stop()
+
+
+def setup_logger(no_tui: bool = False) -> logging.Logger:
+    global _file_log_listener
     logger = logging.getLogger("Recorder")
     logger.setLevel(logging.DEBUG)
 
@@ -241,17 +283,42 @@ def setup_logger() -> logging.Logger:
         formatter = logging.Formatter(
             "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
         )
-        file_handler = logging.FileHandler(LOG_FILE_PATH, encoding="utf-8")
-        file_handler.setLevel(logging.DEBUG)
+        file_handler = RotatingFileHandler(
+            LOG_FILE_PATH,
+            maxBytes=LOG_FILE_MAX_BYTES,
+            backupCount=LOG_FILE_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(get_log_level())
         file_handler.setFormatter(formatter)
         file_handler.addFilter(FfmpegStderrFilter())
-        logger.addHandler(file_handler)
+
+        file_log_queue: queue.Queue = queue.Queue(-1)
+        std_queue_handler = StdQueueHandler(file_log_queue)
+        std_queue_handler.setLevel(get_log_level())
+        std_queue_handler.addFilter(FfmpegStderrFilter())
+        logger.addHandler(std_queue_handler)
+
+        _file_log_listener = QueueListener(
+            file_log_queue, file_handler, respect_handler_level=True
+        )
+        _file_log_listener.start()
+        atexit.register(stop_file_log_listener)
 
     # QueueHandler is always active (for UI display)
     queue_handler = QueueHandler(log_queue)
     queue_handler.setLevel(logging.INFO)
     queue_handler.setFormatter(logging.Formatter("%(asctime)s - %(message)s"))
     logger.addHandler(queue_handler)
+
+    if no_tui:
+        if hasattr(sys.stdout, "reconfigure"):
+            with contextlib.suppress(Exception):
+                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        stdout_handler = logging.StreamHandler(sys.stdout)
+        stdout_handler.setLevel(logging.INFO)
+        stdout_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+        logger.addHandler(stdout_handler)
 
     logger.propagate = False
 
@@ -1262,7 +1329,9 @@ async def get_live_info(
             f"Successfully fetched live info for channel: {channel.get('name', 'Unknown')}"
         )
 
-        content = data.get("content", {})
+        content = data.get("content") if isinstance(data, dict) else None
+        if not isinstance(content, dict):
+            return "CLOSE", {}
         status = content.get("status", "")
         is_member_only = content.get("membershipBenefitType") == "MEMBER_ONLY"
         if status == "OPEN" and is_member_only and not has_auth_cookies(cookies):
@@ -1664,7 +1733,6 @@ time_pattern = re.compile(r"(\d+):(\d+):(\d+)\.(\d+)")
 
 
 def parse_time(time_str):
-    logger.debug(f"Parsing out_time: {time_str}")
     match = time_pattern.match(time_str)
     if not match:
         return 0
@@ -2508,6 +2576,7 @@ async def record_stream(
                     cookies: Dict[str, str] = {}
                     plan: Optional[Dict[str, Any]] = None
                     auth_sig: Optional[Tuple[str, str, str]] = None
+                    consecutive_live_info_errors = 0
                     while not shutdown_event.is_set():
                         raw_config = await load_config_async()
                         latest = await load_settings()
@@ -2715,13 +2784,26 @@ async def record_stream(
                                 runtime_hevc_failures.clear()
                                 runtime_h264_failures.clear()
 
+                        if status == "OPEN":
+                            consecutive_live_info_errors = 0
                         if status != "OPEN":
+                            if status == "":
+                                consecutive_live_info_errors += 1
+                                wait_seconds = max(
+                                    timeout,
+                                    min(60, timeout * (2 ** (consecutive_live_info_errors - 1))),
+                                )
+                            else:
+                                consecutive_live_info_errors = 0
+                                wait_seconds = timeout
                             logger.info(
                                 tr("record.waiting_live", channel_name=channel_name)
                             )
+                        else:
+                            wait_seconds = timeout
                         try:
                             await asyncio.wait_for(
-                                shutdown_event.wait(), timeout=timeout
+                                shutdown_event.wait(), timeout=wait_seconds
                             )
                         except asyncio.TimeoutError:
                             continue
@@ -2930,6 +3012,7 @@ async def record_stream(
                                 stream_url,
                                 stream_name,
                                 *continuity.arguments(record_previous_hour),
+                                *(["--chzzk-prefer-standard-hls"] if raw_config.get("prefer_standard_hls") is True else []),
                                 '--chzzk-buffer-dir',
                                 media_buffer_directory.name if media_buffer_directory is not None else '-',
                                 *active_attempt.stop_arguments(),
@@ -4077,8 +4160,8 @@ async def display_progress(stop_event: asyncio.Event):
         console.print(Text(message))
 
 
-async def main(stdin_stop: bool = False) -> int:
-    setup_logger()
+async def main(stdin_stop: bool = False, no_tui: bool = False) -> int:
+    setup_logger(no_tui=no_tui)
     resolver = install_internal_dns_resolver()
     if not stdin_stop:
         print(tr("record.startup_banner"))
@@ -4107,7 +4190,9 @@ async def main(stdin_stop: bool = False) -> int:
         threading.Thread(target=_watch_stdin_stop, daemon=True).start()
 
     display_stop_event = asyncio.Event()
-    display_task = asyncio.create_task(display_progress(display_stop_event))
+    display_task = (
+        None if no_tui else asyncio.create_task(display_progress(display_stop_event))
+    )
     exit_code = 0
 
     try:
@@ -4128,7 +4213,8 @@ async def main(stdin_stop: bool = False) -> int:
         shutdown_event.set()
         logger.info(tr("record.shutdown_complete"))
         display_stop_event.set()
-        await display_task
+        if display_task is not None:
+            await display_task
     return exit_code
 
 
@@ -4142,6 +4228,7 @@ def run():
     parser.add_argument("--stdin-stop", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--config", type=Path, default=CONFIG_FILE_PATH)
     parser.add_argument("--continuity-report", type=Path, help=tr("record.continuity_report_help"))
+    parser.add_argument("--no-tui", action="store_true", help="Disable Rich TUI and output plain logs")
     args = parser.parse_args()
     CONFIG_FILE_PATH = args.config.resolve()
     LOG_FILE_PATH = CONFIG_FILE_PATH.parent / "log.log"
@@ -4168,10 +4255,16 @@ def run():
             except OSError as error:
                 print(tr("record.continuity_report_failed", error=error), file=sys.stderr)
                 return 1
-        with terminal_display_mode() as vt_enabled:
-            console = Console(legacy_windows=False if vt_enabled else None, emoji=False)
-            result = asyncio.run(main(args.stdin_stop))
+        use_no_tui = bool(args.no_tui or get_no_tui())
+        if use_no_tui:
+            console = Console(emoji=False)
+            result = asyncio.run(main(args.stdin_stop, no_tui=True))
+        else:
+            with terminal_display_mode() as vt_enabled:
+                console = Console(legacy_windows=False if vt_enabled else None, emoji=False)
+                result = asyncio.run(main(args.stdin_stop, no_tui=False))
     finally:
+        stop_file_log_listener()
         if continuity_report is not None:
             continuity_report.finish(result == 0)
             if continuity_report.failed:

@@ -9,9 +9,9 @@ from unittest.mock import patch
 
 import i18n
 import settings
-from process_utils import sanitize_terminal_text
 from config_store import (
     FIXED_OUTPUT_DIR,
+    INVALID_FOLDER_CHARS,
     ConfigStore,
     default_config,
     format_split_size,
@@ -19,6 +19,11 @@ from config_store import (
     normalize_config,
     normalize_log_level,
     update_channel_name,
+)
+from process_utils import (
+    above_normal_creationflags,
+    elevate_current_process_priority,
+    sanitize_terminal_text,
 )
 from recording_buffer import (
     _retry_fs_op,
@@ -419,6 +424,97 @@ class CustomCliTests(unittest.TestCase):
                 i18n.translate(lang, "record.stale_buffers_cleaned", count=3),
                 "record.stale_buffers_cleaned",
             )
+
+    def test_v107_fullwidth_folder_chars_priority_and_i18n(self):
+        fullwidth = "\uff3c\uff0f\uff1a\uff0a\uff1f\uff02\uff1c\uff1e\uff5c"
+        self.assertEqual(INVALID_FOLDER_CHARS.sub("", f"a{fullwidth}b"), "ab")
+        if sys.platform == "win32":
+            self.assertEqual(above_normal_creationflags(0) & 0x8000, 0x8000)
+        else:
+            self.assertEqual(above_normal_creationflags(0x10), 0)
+        self.assertIsInstance(elevate_current_process_priority(), bool)
+
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            for key in ("record.low_disk_space", "record.disk_full_error"):
+                self.assertNotEqual(
+                    i18n.translate(
+                        lang, key, channel_name="ch", path="C:\\liverecord", free="1 GB", returncode=-28
+                    ),
+                    key,
+                )
+
+    def test_v107_recorder_filename_titles_dir_enospc_and_log_throttling(self):
+        import asyncio
+        import json
+        from unittest.mock import Mock
+
+        try:
+            import chzzk_record as recorder
+            from recording_continuity import EVENT_PREFIX, RecordingContinuity
+        except ModuleNotFoundError:
+            self.skipTest("recorder dependencies not installed in this environment")
+
+        # 1. Fullwidth reserved chars removed
+        sanitized = recorder.sanitize_filename_component("제네르바 실팰 하다가 뛰어왔어 (ω＼)")
+        self.assertNotIn("\uff3c", sanitized)
+        self.assertNotIn("\\", sanitized)
+        self.assertEqual(sanitized, "제네르바 실팰 하다가 뛰어왔어 (ω)")
+        all_reserved = "\\/:*?\"<>|\uff3c\uff0f\uff1a\uff0a\uff1f\uff02\uff1c\uff1e\uff5c"
+        self.assertEqual(recorder.sanitize_filename_component(f"ok{all_reserved}end"), "okend")
+
+        # 2. Title-overflow .txt saved inside <output_dir>/titles/
+        root = Path(self.tmp.name) / "liverecord"
+        root.mkdir(parents=True, exist_ok=True)
+        media = root / "clip.mkv"
+        recorder.save_original_title(media, "원본 긴 제목")
+        titles_dir = root / "titles"
+        self.assertFalse((root / "clip.txt").exists())
+        self.assertEqual((titles_dir / "clip.txt").read_text(encoding="utf-8"), "원본 긴 제목")
+        # Identical title deduplicates
+        recorder.save_original_title(media, "원본 긴 제목")
+        self.assertFalse((titles_dir / "clip_title.txt").exists())
+        # Different title preserves existing note
+        recorder.save_original_title(media, "다른 긴 제목")
+        self.assertEqual((titles_dir / "clip_title.txt").read_text(encoding="utf-8"), "다른 긴 제목")
+
+        # 3. ENOSPC return code detection
+        self.assertTrue(recorder.is_enospc_returncode(-28))
+        self.assertTrue(recorder.is_enospc_returncode(4294967268))
+        self.assertFalse(recorder.is_enospc_returncode(0))
+        self.assertFalse(recorder.is_enospc_returncode(1))
+
+        # 4. Repeated live-info error throttling
+        mock_logger = Mock()
+        recorder._live_info_error_state.clear()
+        with patch.object(recorder, "logger", mock_logger):
+            ch = {"id": "d" * 32, "name": "test"}
+            for _ in range(13):
+                recorder._log_live_info_error(ch, "native:500", "err")
+            self.assertEqual(mock_logger.error.call_count, 2)  # 1st and 12th
+            self.assertEqual(mock_logger.debug.call_count, 11)
+            recorder._log_live_info_error(ch, "native:503", "err2")
+            self.assertEqual(mock_logger.error.call_count, 3)  # new key resets count
+            recorder._live_info_error_state.clear()
+
+        # 5. Akamai duplicate source INFO suppression
+        async def _check_source_dedup():
+            reader = asyncio.StreamReader()
+            ev1 = {"version": 1, "kind": "source", "live_id": 1, "rendition": "1080p",
+                   "cdn": "akamai", "mode": "llhls", "state": "ready", "independent_cdn": True}
+            ev2 = dict(ev1)
+            ev3 = dict(ev1, state="unavailable")
+            for ev in (ev1, ev2, ev3):
+                reader.feed_data((EVENT_PREFIX + json.dumps(ev) + "\n").encode("utf-8"))
+            reader.feed_eof()
+            cont = RecordingContinuity()
+            cont.begin(1)
+            src_logger = Mock()
+            with patch.object(recorder, "logger", src_logger):
+                await recorder.read_log_stream(reader, "streamlink", "ch1", cont, "chan")
+            self.assertEqual(src_logger.info.call_count, 2)
+            self.assertEqual(src_logger.debug.call_count, 1)
+
+        asyncio.run(_check_source_dedup())
 
 
 if __name__ == "__main__":

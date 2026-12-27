@@ -10,7 +10,7 @@ import tempfile
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 
-from process_utils import hidden_process_kwargs
+from process_utils import above_normal_creationflags, hidden_process_kwargs
 
 _INPUT_LIMIT = 64 * 1024
 _OUTPUT_LIMIT = 8 * 1024 * 1024
@@ -88,10 +88,15 @@ class NativeLiveClient:
         if self.executable is None or self._disabled:
             return self
         try:
+            proc_kwargs = hidden_process_kwargs()
+            if os.name == "nt":
+                proc_kwargs["creationflags"] = above_normal_creationflags(
+                    proc_kwargs.get("creationflags", 0)
+                )
             self._process = await asyncio.create_subprocess_exec(
                 str(self.executable), "serve", stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=subprocess.DEVNULL,
-                limit=_OUTPUT_LIMIT + 1, **hidden_process_kwargs(),
+                limit=_OUTPUT_LIMIT + 1, **proc_kwargs,
             )
             self._reader_task = asyncio.create_task(self._read_replies())
             reply = await self._request("hello", timeout=_HELLO_TIMEOUT)

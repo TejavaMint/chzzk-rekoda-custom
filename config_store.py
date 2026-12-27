@@ -169,7 +169,7 @@ SAFE_BITRATE = re.compile(r"^\d+[kKmM]?$")
 
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
-INVALID_FOLDER_CHARS = re.compile(r'[<>:"/\\|?*]')
+INVALID_FOLDER_CHARS = re.compile(r'[<>:"/\\|?*\uff3c\uff0f\uff1a\uff0a\uff1f\uff02\uff1c\uff1e\uff5c]')
 
 WINDOWS_RESERVED_NAMES = {
     "CON",

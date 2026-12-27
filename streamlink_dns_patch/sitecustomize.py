@@ -7,3 +7,11 @@ if os.environ.get("CHZZK_REKODA_ENABLE_DOH_DNS") == "1":
         install_doh_dns()
     except Exception:
         pass
+
+if os.environ.get("CHZZK_REKODA_PRIORITY") == "above_normal":
+    try:
+        from process_utils import elevate_current_process_priority
+
+        elevate_current_process_priority()
+    except Exception:
+        pass

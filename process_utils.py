@@ -21,6 +21,38 @@ def hidden_process_kwargs():
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+WINDOWS_ABOVE_NORMAL_PRIORITY_CLASS = getattr(
+    subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0x00008000
+)
+
+
+def above_normal_creationflags(base_flags: int = 0) -> int:
+    if os.name != "nt":
+        return 0
+    return int(base_flags) | WINDOWS_ABOVE_NORMAL_PRIORITY_CLASS
+
+
+def elevate_current_process_priority() -> bool:
+    """Raise current process priority to AboveNormal on Windows (no-op elsewhere)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.SetPriorityClass.restype = wintypes.BOOL
+        handle = kernel32.GetCurrentProcess()
+        return bool(
+            kernel32.SetPriorityClass(handle, WINDOWS_ABOVE_NORMAL_PRIORITY_CLASS)
+        )
+    except Exception:
+        return False
+
+
 def read_pipe(fd, size):
     """Read a GUI pipe without CRT buffering or buffered-stdin shutdown locks."""
     if sys.platform != "win32":

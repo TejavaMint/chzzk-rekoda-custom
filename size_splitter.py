@@ -15,8 +15,10 @@ from typing import Awaitable, Callable, List, Optional, Tuple
 async def create_isolated_subprocess_exec(*cmd: str, **kwargs) -> asyncio.subprocess.Process:
     """Create a subprocess isolated into its own session/process group."""
     if os.name == "nt":
-        creationflags = int(kwargs.pop("creationflags", 0)) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        creationflags = (
+            int(kwargs.pop("creationflags", 0))
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0x00008000)
         )
         return await asyncio.create_subprocess_exec(
             *cmd, creationflags=creationflags, **kwargs

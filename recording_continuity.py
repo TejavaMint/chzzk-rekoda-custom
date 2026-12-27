@@ -155,6 +155,7 @@ class RecordingContinuity:
         self.boundary = False
         self.attempt_output = False
         self.checkpoint_resume = False
+        self.last_source_states = {}
 
     def begin(self, live_id):
         if live_id != self.live_id:
@@ -162,6 +163,7 @@ class RecordingContinuity:
             self.initial_handled = False
             self.resume = None
             self.checkpoint_resume = False
+            self.last_source_states.clear()
         self.boundary = False
         self.attempt_output = False
 

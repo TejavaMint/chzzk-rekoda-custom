@@ -67,13 +67,15 @@ jobs:
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = "$PWD\native\target"
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
           cargo +stable build --release --locked --manifest-path native/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path native/bin | Out-Null
           Copy-Item -Force native/target/release/chzzk-native.exe native/bin/chzzk-native.exe
           uv run --no-sync python scripts/install_rust.py --build-media
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run --no-sync python -c "import glob, sys; from native_backend import native_executable, native_media_validator; exe = native_executable(); val = native_media_validator(); pyds = glob.glob('native/bin/rust_media_validator*.pyd'); print('exe:', exe, 'val:', val, 'pyds:', pyds); sys.exit(0 if exe and val and pyds else 1)"
+          uv run --no-sync python -c "import glob, pathlib, sys; from native_backend import native_executable, native_media_validator; exe = native_executable(); val = native_media_validator(); pyds = glob.glob('native/bin/rust_media_validator*.pyd'); raw = pathlib.Path(exe).read_bytes().lower() if exe else b''; static_ok = b'vcruntime140.dll' not in raw; print('exe:', exe, 'static_crt:', static_ok, 'val:', val, 'pyds:', pyds); sys.exit(0 if exe and static_ok and val and pyds else 1)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows native binaries

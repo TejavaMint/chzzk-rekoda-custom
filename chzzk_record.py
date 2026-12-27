@@ -38,7 +38,9 @@ from config_store import (
     update_channel_name,
 )
 from process_utils import (
+    above_normal_creationflags,
     console_python,
+    elevate_current_process_priority,
     hidden_process_kwargs,
     sanitize_terminal_text,
     terminal_display_mode,
@@ -436,7 +438,13 @@ def install_internal_dns_resolver() -> Optional[DohResolver]:
 LIVE_DETAIL_API = (
     "https://api.chzzk.naver.com/service/v3/channels/{channel_id}/live-detail"
 )
-SPECIAL_CHARS_REMOVER = re.compile(r'[\\/:*?"<>|]')
+SPECIAL_CHARS_REMOVER = re.compile(
+    r'[\\/:*?"<>|\uff3c\uff0f\uff1a\uff0a\uff1f\uff02\uff1c\uff1e\uff5c]'
+)
+TITLE_SIDECAR_DIR_NAME = "titles"
+LOW_DISK_SPACE_BYTES = 2 * 1024 * 1024 * 1024
+LIVE_INFO_ERROR_LOG_INTERVAL = 12
+_live_info_error_state: Dict[str, Tuple[str, int]] = {}
 CONTROL_CHARS_REMOVER = re.compile(r"[\x00-\x1f\x7f]")
 SAFE_CHANNEL_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 SAFE_FFMPEG_VALUE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
@@ -814,9 +822,50 @@ async def drain_task(task: asyncio.Task, timeout: float = 5.0) -> None:
         raise
 
 
+def is_enospc_returncode(code: Optional[int]) -> bool:
+    return (
+        isinstance(code, int)
+        and code != 0
+        and (code == -28 or (code & 0xFFFFFFFF) == 0xFFFFFFE4)
+    )
+
+
+def warn_if_low_disk_space(output_dir: Path, channel_name: str) -> None:
+    try:
+        free_bytes = shutil.disk_usage(output_dir).free
+    except OSError:
+        return
+    if free_bytes < LOW_DISK_SPACE_BYTES:
+        logger.warning(
+            tr(
+                "record.low_disk_space",
+                channel_name=channel_name,
+                path=output_dir,
+                free=format_size(free_bytes),
+            )
+        )
+
+
+def _log_live_info_error(
+    channel: Dict[str, Any], error_key: str, message: str
+) -> None:
+    cid = str(channel.get("id", ""))
+    prev = _live_info_error_state.get(cid)
+    count = (prev[1] + 1) if (prev is not None and prev[0] == error_key) else 1
+    _live_info_error_state[cid] = (error_key, count)
+    if count == 1 or count % LIVE_INFO_ERROR_LOG_INTERVAL == 0:
+        logger.error(message)
+    else:
+        logger.debug(message)
+
+
 def isolated_subprocess_kwargs() -> Dict[str, Any]:
     if os.name == "nt":
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+        return {
+            "creationflags": above_normal_creationflags(
+                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+            )
+        }
     return {"start_new_session": True}
 
 
@@ -824,7 +873,8 @@ def streamlink_subprocess_env() -> Dict[str, str]:
     env = os.environ.copy()
     env.pop("PYTHONUNBUFFERED", None)
     dns_settings = get_dns_settings_sync()
-    if not dns_settings["enable"]:
+    need_sitecustomize = os.name == "nt" or dns_settings["enable"]
+    if not need_sitecustomize:
         return env
 
     python_paths = [str(STREAMLINK_DNS_PATCH_DIR), str(BASE_DIR)]
@@ -833,8 +883,14 @@ def streamlink_subprocess_env() -> Dict[str, str]:
         python_paths.append(existing_python_path)
 
     env["PYTHONPATH"] = os.pathsep.join(python_paths)
-    env["CHZZK_REKODA_ENABLE_DOH_DNS"] = "1"
-    env["CHZZK_REKODA_DOH_DNS_URL"] = dns_settings["doh_url"]
+    if os.name == "nt":
+        env["CHZZK_REKODA_PRIORITY"] = "above_normal"
+    if dns_settings["enable"]:
+        env["CHZZK_REKODA_ENABLE_DOH_DNS"] = "1"
+        env["CHZZK_REKODA_DOH_DNS_URL"] = dns_settings["doh_url"]
+    else:
+        env.pop("CHZZK_REKODA_ENABLE_DOH_DNS", None)
+        env.pop("CHZZK_REKODA_DOH_DNS_URL", None)
     return env
 
 
@@ -1102,11 +1158,26 @@ async def read_log_stream(
                                   for k, v in fields.items()}
                         if "reason" in fields:
                             fields["reason"] = tr("record.continuity_reason_" + fields["reason"])
+                        is_dup_source = False
                         if event["kind"] == "source":
+                            source_sig = (
+                                event.get("cdn"),
+                                event.get("mode"),
+                                event.get("state"),
+                                event.get("independent_cdn"),
+                            )
+                            source_key = event.get("cdn")
+                            is_dup_source = (
+                                continuity.last_source_states.get(source_key) == source_sig
+                            )
+                            continuity.last_source_states[source_key] = source_sig
                             fields["cdn"] = tr("record.cdn_" + fields["cdn"])
                             fields["mode"] = tr("record.mode_" + fields["mode"])
-                        log_message = (logger.debug if event["kind"] in {"diagnostic", 'recovery_snapshot'} else
-                                       logger.warning if warning else logger.info)
+                        log_message = (
+                            logger.debug
+                            if (event["kind"] in {"diagnostic", "recovery_snapshot"} or is_dup_source)
+                            else logger.warning if warning else logger.info
+                        )
                         log_message(tr(key, channel_name=channel_name, **fields))
                 continue
             line_str = re.sub(
@@ -1394,7 +1465,9 @@ async def get_live_info(
 
         content = data.get("content") if isinstance(data, dict) else None
         if not isinstance(content, dict):
+            _live_info_error_state.pop(str(channel.get("id", "")), None)
             return "CLOSE", {}
+        _live_info_error_state.pop(str(channel.get("id", "")), None)
         status = content.get("status", "")
         is_member_only = content.get("membershipBenefitType") == "MEMBER_ONLY"
         if status == "OPEN" and is_member_only and not has_auth_cookies(cookies):
@@ -1411,7 +1484,7 @@ async def get_live_info(
             ))
             return "MEMBER_ONLY_ACCESS_REQUIRED", {}
         if status == "CLOSE":
-            logger.info(tr(
+            logger.debug(tr(
                 "record.channel_not_live",
                 channel_name=channel.get("name", tr("common.unknown")),
             ))
@@ -1425,18 +1498,26 @@ async def get_live_info(
     except NativeRequestError as error:
         reason = (f"HTTP {error.status}" if error.status is not None
                   else tr("record.native_request_error"))
-        logger.error(tr(
-            "record.http_live_info_error",
-            channel_name=channel.get("name", tr("common.unknown")),
-            error=reason,
-        ))
+        _log_live_info_error(
+            channel,
+            f"native:{error.status}",
+            tr(
+                "record.http_live_info_error",
+                channel_name=channel.get("name", tr("common.unknown")),
+                error=reason,
+            ),
+        )
     except aiohttp.ClientError as e:
-        logger.error(
-            tr("record.http_live_info_error", channel_name=channel.get("name", tr("common.unknown")), error=e)
+        _log_live_info_error(
+            channel,
+            f"http:{type(e).__name__}:{getattr(e, 'status', '')}",
+            tr("record.http_live_info_error", channel_name=channel.get("name", tr("common.unknown")), error=e),
         )
     except Exception as e:
-        logger.error(
-            tr("record.live_info_failed", channel_name=channel.get("name", tr("common.unknown")), error=e)
+        _log_live_info_error(
+            channel,
+            f"exc:{type(e).__name__}",
+            tr("record.live_info_failed", channel_name=channel.get("name", tr("common.unknown")), error=e),
         )
     return "", {}
 
@@ -1467,12 +1548,14 @@ def shorten_filename(filename: str) -> str:
 
 
 def save_original_title(media_path: Path, title: str) -> None:
-    """Sidecar for each retained media file, including incomplete recordings."""
+    """Sidecar for each retained media file, stored inside a dedicated titles subfolder."""
     name = media_path.name.removesuffix(".part")
     stem = Path(name).stem
+    titles_dir = media_path.parent / TITLE_SIDECAR_DIR_NAME
+    titles_dir.mkdir(parents=True, exist_ok=True)
     for index in range(1000):
         suffix = "" if index == 0 else ("_title" if index == 1 else f"_title_{index}")
-        sidecar = media_path.with_name(shorten_filename(f"{stem}{suffix}.txt"))
+        sidecar = titles_dir / shorten_filename(f"{stem}{suffix}.txt")
         try:
             with sidecar.open("x", encoding="utf-8", newline="") as output:
                 output.write(title)
@@ -2640,6 +2723,7 @@ async def record_stream(
                     plan: Optional[Dict[str, Any]] = None
                     auth_sig: Optional[Tuple[str, str, str]] = None
                     consecutive_live_info_errors = 0
+                    last_idle_logged_status: Optional[str] = None
                     while not shutdown_event.is_set():
                         raw_config = await load_config_async()
                         latest = await load_settings()
@@ -2857,6 +2941,7 @@ async def record_stream(
 
                         if status == "OPEN":
                             consecutive_live_info_errors = 0
+                            last_idle_logged_status = None
                         if status != "OPEN":
                             if status == "":
                                 consecutive_live_info_errors += 1
@@ -2867,9 +2952,12 @@ async def record_stream(
                             else:
                                 consecutive_live_info_errors = 0
                                 wait_seconds = timeout
-                            logger.info(
-                                tr("record.waiting_live", channel_name=channel_name)
-                            )
+                            idle_msg = tr("record.waiting_live", channel_name=channel_name)
+                            if status != last_idle_logged_status:
+                                logger.info(idle_msg)
+                                last_idle_logged_status = status
+                            else:
+                                logger.debug(idle_msg)
                         else:
                             wait_seconds = timeout
                         try:
@@ -2881,6 +2969,7 @@ async def record_stream(
 
                     if shutdown_event.is_set() or plan is None:
                         break
+                    last_idle_logged_status = None
 
                     if platform_name == PLATFORM_CHZZK:
                         continuity.begin(live_info.get("liveId"))
@@ -2957,6 +3046,7 @@ async def record_stream(
                         sanitize_filename_component,
                     )
                     output_dir.mkdir(parents=True, exist_ok=True)
+                    warn_if_low_disk_space(output_dir, channel_name)
                     current_live_id = live_info.get('liveId')
                     if platform_name == PLATFORM_CHZZK:
                         if media_buffer_directory is not None and media_buffer_live_id != current_live_id:
@@ -3551,6 +3641,7 @@ async def record_stream(
                                         tr("gui.title_save_failed", error=error)
                                     )
                                 logger.info(tr("record.segment_saved", path=seg_path))
+                                warn_if_low_disk_space(output_dir, channel_name)
 
                             async def _on_seg_incomplete(
                                 seg_path: Path, code: int
@@ -3565,6 +3656,15 @@ async def record_stream(
                                 except (OSError, UnicodeError) as error:
                                     logger.warning(
                                         tr("gui.title_save_failed", error=error)
+                                    )
+                                if is_enospc_returncode(code):
+                                    logger.error(
+                                        tr(
+                                            "record.disk_full_error",
+                                            channel_name=channel_name,
+                                            path=output_dir,
+                                            returncode=code,
+                                        )
                                     )
                                 logger.warning(
                                     tr(
@@ -3769,6 +3869,33 @@ async def record_stream(
                                     tr("gui.stopped_before_input", channel_name=channel_name)
                                 )
                             else:
+                                splitter_last_code = (
+                                    splitter_result.last_returncode
+                                    if splitter_result is not None
+                                    else None
+                                )
+                                if (
+                                    is_enospc_returncode(ffmpeg_returncode)
+                                    or is_enospc_returncode(splitter_last_code)
+                                    or "no space left on device" in ffmpeg_diagnostics.lower()
+                                ):
+                                    enospc_code = (
+                                        ffmpeg_returncode
+                                        if is_enospc_returncode(ffmpeg_returncode)
+                                        else (
+                                            splitter_last_code
+                                            if is_enospc_returncode(splitter_last_code)
+                                            else ffmpeg_returncode
+                                        )
+                                    )
+                                    logger.error(
+                                        tr(
+                                            "record.disk_full_error",
+                                            channel_name=channel_name,
+                                            path=output_dir,
+                                            returncode=enospc_code,
+                                        )
+                                    )
                                 logger.warning(
                                     tr("record.ffmpeg_failed", channel_name=channel_name)
                                 )
@@ -4232,6 +4359,7 @@ async def display_progress(stop_event: asyncio.Event):
 
 
 async def main(stdin_stop: bool = False, no_tui: bool = False) -> int:
+    elevate_current_process_priority()
     setup_logger(no_tui=no_tui)
     legacy_dirs = {FIXED_OUTPUT_DIR}
     raw_channels = load_config_sync().get("channels", [])

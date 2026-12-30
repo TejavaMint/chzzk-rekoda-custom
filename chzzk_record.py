@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -105,9 +106,12 @@ LOG_FILE_PATH = BASE_DIR / "log.log"
 DEFAULT_DOH_URL = "https://dns.adguard-dns.com/dns-query"
 STREAMLINK_DNS_PATCH_DIR = BASE_DIR / "streamlink_dns_patch"
 
-DEFAULT_RESCAN_INTERVAL_SECONDS = 60
+DEFAULT_RESCAN_INTERVAL_SECONDS = 10
 MIN_RESCAN_INTERVAL_SECONDS = 1
 MAX_RESCAN_INTERVAL_SECONDS = 3600
+DEFAULT_ERROR_RESCAN_INTERVAL_SECONDS = 60
+MIN_ERROR_RESCAN_INTERVAL_SECONDS = 1
+MAX_ERROR_RESCAN_INTERVAL_SECONDS = 3600
 DEFAULT_OUTPUT_FORMAT = "mkv"
 SUPPORTED_OUTPUT_FORMATS = {"ts", "mkv", "webm"}
 DEFAULT_RECORDING_SPLIT_MINUTES = 0
@@ -438,8 +442,15 @@ def install_internal_dns_resolver() -> Optional[DohResolver]:
 LIVE_DETAIL_API = (
     "https://api.chzzk.naver.com/service/v3/channels/{channel_id}/live-detail"
 )
-SPECIAL_CHARS_REMOVER = re.compile(
-    r'[\\/:*?"<>|\uff3c\uff0f\uff1a\uff0a\uff1f\uff02\uff1c\uff1e\uff5c]'
+RCLONE_HAZARD_REMOVER = re.compile(r"[\u2400-\u2421\uff0e]")
+NON_ASCII_SPACES = re.compile(r"[\u00a0\u2000-\u200a\u3000]")
+INVISIBLE_CHARS_REMOVER = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u00ad\u200b\u200c\u200e\u200f"
+    r"\u202a-\u202e\u2060-\u206f\ufeff]"
+)
+SPECIAL_CHARS_REMOVER = re.compile(r'[\\/:*?"<>|#%`$;]')
+FULLWIDTH_TO_HALFWIDTH = str.maketrans(
+    {chr(c): chr(c - 0xFEE0) for c in range(0xFF01, 0xFF5F)}
 )
 TITLE_SIDECAR_DIR_NAME = "titles"
 LOW_DISK_SPACE_BYTES = 2 * 1024 * 1024 * 1024
@@ -557,7 +568,8 @@ AV1_ENCODER_PROBE_LOCK = asyncio.Lock()
 PLUGIN_DIR_PATH = BASE_DIR / "plugin"
 
 # Max filename length constants
-MAX_FILENAME_BYTES = 255
+MAX_FILENAME_BYTES = 240
+MAX_WINDOWS_PATH_CHARS = 250
 MAX_HASH_LENGTH = 8
 RESERVED_BYTES = MAX_HASH_LENGTH + 1  # Hash length and one underscore
 
@@ -590,15 +602,33 @@ def sanitize_cookie_value(value: Any) -> str:
 
 
 def sanitize_filename_component(value: Any, fallback: str = "untitled") -> str:
-    text = str(value or "").strip()
+    text = unicodedata.normalize("NFC", str(value or ""))
+    # Remove rclone hazard chars (including U+FF0E fullwidth period) BEFORE
+    # folding fullwidth ASCII so U+FF0E never turns into a literal '.'.
+    text = RCLONE_HAZARD_REMOVER.sub("", text)
+    text = text.translate(FULLWIDTH_TO_HALFWIDTH)
+    text = INVISIBLE_CHARS_REMOVER.sub("", text)
+    text = NON_ASCII_SPACES.sub(" ", text)
     text = SPECIAL_CHARS_REMOVER.sub("", text)
     text = CONTROL_CHARS_REMOVER.sub("", text)
-    text = re.sub(r"\s+", " ", text).strip(" .")
+    text = re.sub(r"\s+", " ", text).strip(" .-\u200d")
     if not text:
         text = fallback
     if text.upper().split(".", 1)[0] in WINDOWS_RESERVED_NAMES:
         text = f"_{text}"
     return text
+
+
+def _truncate_stem(name: str, max_bytes: int, max_chars: int) -> str:
+    trimmed = name[: max(1, max_chars)]
+    encoded = trimmed.encode("utf-8")
+    if len(encoded) > max_bytes:
+        trimmed = encoded[: max(1, max_bytes)].decode("utf-8", "ignore")
+    return trimmed.strip(" .-\u200d") or "recording"
+
+
+def _guard_leading_filename(name: str) -> str:
+    return name.lstrip(".- ") or "recording"
 
 
 def resolve_output_dir(value: Any = None) -> Path:
@@ -1522,7 +1552,7 @@ async def get_live_info(
     return "", {}
 
 
-def shorten_filename(filename: str) -> str:
+def shorten_filename(filename: str, output_dir: Optional[Path] = None) -> str:
     if filename.endswith(".part"):
         final_name = filename[: -len(".part")]
         name, final_ext = os.path.splitext(final_name)
@@ -1530,14 +1560,25 @@ def shorten_filename(filename: str) -> str:
     else:
         name, compound_ext = os.path.splitext(filename)
 
+    name = _guard_leading_filename(name)
+    filename = f"{name}{compound_ext}"
+
+    dir_len = (len(str(output_dir)) + 1) if output_dir is not None else 0
+    max_total_chars = max(64, MAX_WINDOWS_PATH_CHARS - dir_len)
     filename_bytes = filename.encode("utf-8")
-    if len(filename_bytes) > MAX_FILENAME_BYTES:
+    over_bytes = len(filename_bytes) > MAX_FILENAME_BYTES
+    over_chars = len(filename) > max_total_chars
+    if over_bytes or over_chars:
         hash_value = hashlib.sha256(filename_bytes).hexdigest()[:MAX_HASH_LENGTH]
-        max_name_length = MAX_FILENAME_BYTES - (
+        max_name_bytes = MAX_FILENAME_BYTES - (
             len(compound_ext.encode("utf-8")) + MAX_HASH_LENGTH + 1
         )
-        shortened_name_bytes = name.encode("utf-8")[:max_name_length]
-        shortened_name = shortened_name_bytes.decode("utf-8", "ignore")
+        max_name_chars = max(
+            1, max_total_chars - (len(compound_ext) + MAX_HASH_LENGTH + 1)
+        )
+        shortened_name = _guard_leading_filename(
+            _truncate_stem(name, max_name_bytes, max_name_chars)
+        )
         shortened_filename = f"{shortened_name}_{hash_value}{compound_ext}"
         logger.warning(
             tr("record.filename_too_long", filename=filename, shortened=shortened_filename)
@@ -1555,7 +1596,7 @@ def save_original_title(media_path: Path, title: str) -> None:
     titles_dir.mkdir(parents=True, exist_ok=True)
     for index in range(1000):
         suffix = "" if index == 0 else ("_title" if index == 1 else f"_title_{index}")
-        sidecar = titles_dir / shorten_filename(f"{stem}{suffix}.txt")
+        sidecar = titles_dir / shorten_filename(f"{stem}{suffix}.txt", output_dir=titles_dir)
         try:
             with sidecar.open("x", encoding="utf-8", newline="") as output:
                 output.write(title)
@@ -1651,7 +1692,7 @@ def unique_recording_paths(
 ) -> Tuple[Path, Path]:
     for index in range(1000):
         candidate_base = base_name if index == 0 else f"{base_name}_{index}"
-        temp_name = shorten_filename(f"{candidate_base}.{extension}.part")
+        temp_name = shorten_filename(f"{candidate_base}.{extension}.part", output_dir=output_dir)
         final_name = temp_name[: -len(".part")]
         temp_path = output_dir / temp_name
         final_path = output_dir / final_name
@@ -1668,22 +1709,31 @@ def unique_recording_paths(
     raise FileExistsError(base_name)
 
 
-def shorten_segment_template(base_name: str, extension: str) -> str:
+def shorten_segment_template(
+    base_name: str, extension: str, output_dir: Optional[Path] = None
+) -> str:
+    base_name = _guard_leading_filename(base_name)
     suffix = f"_%03d.{extension}"
     part_reserve = len(".part".encode("utf-8"))
     filename = f"{base_name}{suffix}"
     filename_bytes = filename.encode("utf-8")
-    if len(filename_bytes) + part_reserve <= MAX_FILENAME_BYTES:
+    dir_len = (len(str(output_dir)) + 1) if output_dir is not None else 0
+    max_total_chars = max(64, MAX_WINDOWS_PATH_CHARS - dir_len)
+    over_bytes = len(filename_bytes) + part_reserve > MAX_FILENAME_BYTES
+    over_chars = len(filename) + part_reserve > max_total_chars
+    if not over_bytes and not over_chars:
         return filename
 
     hash_value = hashlib.sha256(filename_bytes).hexdigest()[:MAX_HASH_LENGTH]
-    max_name_length = MAX_FILENAME_BYTES - (
+    max_name_bytes = MAX_FILENAME_BYTES - (
         len(suffix.encode("utf-8")) + part_reserve + MAX_HASH_LENGTH + 1
     )
-    shortened_name_bytes = base_name.encode("utf-8")[:max_name_length]
-    shortened_name = shortened_name_bytes.decode("utf-8", "ignore").strip(" .")
-    if not shortened_name:
-        shortened_name = "recording"
+    max_name_chars = max(
+        1, max_total_chars - (len(suffix) + part_reserve + MAX_HASH_LENGTH + 1)
+    )
+    shortened_name = _guard_leading_filename(
+        _truncate_stem(base_name, max_name_bytes, max_name_chars)
+    )
     shortened_filename = f"{shortened_name}_{hash_value}{suffix}"
     logger.warning(
         tr(
@@ -1730,11 +1780,13 @@ def unique_segment_template(
     base_name: str,
     extension: str,
     *,
-    reserve_part: bool = False,
+    reserve_part: bool = True,
 ) -> Tuple[Path, str]:
     for index in range(1000):
         candidate_base = base_name if index == 0 else f"{base_name}_{index}"
-        template_name = shorten_segment_template(candidate_base, extension)
+        template_name = shorten_segment_template(
+            candidate_base, extension, output_dir=output_dir
+        )
         first_name = segment_filename(template_name, 1)
         first_segment = output_dir / first_name
         first_part = output_dir / f"{first_name}.part"
@@ -2945,9 +2997,19 @@ async def record_stream(
                         if status != "OPEN":
                             if status == "":
                                 consecutive_live_info_errors += 1
+                                error_timeout = clamp_int(
+                                    raw_config.get("error_timeout"),
+                                    default=DEFAULT_ERROR_RESCAN_INTERVAL_SECONDS,
+                                    min_value=MIN_ERROR_RESCAN_INTERVAL_SECONDS,
+                                    max_value=MAX_ERROR_RESCAN_INTERVAL_SECONDS,
+                                )
                                 wait_seconds = max(
                                     timeout,
-                                    min(60, timeout * (2 ** (consecutive_live_info_errors - 1))),
+                                    min(
+                                        error_timeout,
+                                        timeout
+                                        * (2 ** min(consecutive_live_info_errors - 1, 20)),
+                                    ),
                                 )
                             else:
                                 consecutive_live_info_errors = 0
@@ -3075,8 +3137,9 @@ async def record_stream(
                             segment_output_template, 1
                         )
                         first_part = output_dir / f"{first_seg.name}.part"
-                        with contextlib.suppress(OSError):
-                            first_seg.replace(first_part)
+                        if first_seg.exists() and not first_part.exists():
+                            with contextlib.suppress(OSError):
+                                first_seg.replace(first_part)
                         reserved_output_path = first_part
                         temp_output_path = None
                         final_output_path = None

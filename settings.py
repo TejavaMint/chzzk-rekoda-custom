@@ -15,6 +15,7 @@ from config_store import (
     AUTH_COOKIE_NAMES,
     BROWSER_LOGIN_OPTIONS,
     DEFAULT_DOH_URL,
+    DEFAULT_ERROR_RESCAN_INTERVAL_SECONDS,
     DEFAULT_OUTPUT_FORMAT,
     DEFAULT_RECORDING_SPLIT_MINUTES,
     DEFAULT_RECORDING_SPLIT_MODE,
@@ -22,9 +23,11 @@ from config_store import (
     DEFAULT_RESCAN_INTERVAL_SECONDS,
     ENCODER_PRESETS,
     FIXED_OUTPUT_DIR,
+    MAX_ERROR_RESCAN_INTERVAL_SECONDS,
     MAX_RECORDING_SPLIT_MINUTES,
     MAX_RECORDING_SPLIT_SIZE_MB,
     MAX_RESCAN_INTERVAL_SECONDS,
+    MIN_ERROR_RESCAN_INTERVAL_SECONDS,
     MIN_RECORDING_SPLIT_SIZE_MB,
     MIN_RESCAN_INTERVAL_SECONDS,
     SAFE_CHANNEL_ID,
@@ -661,6 +664,47 @@ def edit_channels():
             try_again()
 
 
+def edit_check_intervals():
+    while True:
+        normal_seconds = config.get("timeout", DEFAULT_RESCAN_INTERVAL_SECONDS)
+        error_seconds = config.get("error_timeout", DEFAULT_ERROR_RESCAN_INTERVAL_SECONDS)
+        print(
+            "\n"
+            + t(
+                "settings.check_interval_menu",
+                normal_seconds=normal_seconds,
+                error_seconds=error_seconds,
+            )
+        )
+        sub_choice = str(input(t("settings.prompt_choice"))).strip()
+        if sub_choice == "1":
+            print(t("settings.current_timeout", seconds=normal_seconds))
+            new_timeout = clamp_int(
+                input(t("settings.prompt_timeout")),
+                DEFAULT_RESCAN_INTERVAL_SECONDS,
+                MIN_RESCAN_INTERVAL_SECONDS,
+                MAX_RESCAN_INTERVAL_SECONDS,
+            )
+            config["timeout"] = new_timeout
+            save_config(config)
+            print(t("settings.timeout_changed"))
+        elif sub_choice == "2":
+            print(t("settings.current_error_timeout", seconds=error_seconds))
+            new_error_timeout = clamp_int(
+                input(t("settings.prompt_error_timeout")),
+                DEFAULT_ERROR_RESCAN_INTERVAL_SECONDS,
+                MIN_ERROR_RESCAN_INTERVAL_SECONDS,
+                MAX_ERROR_RESCAN_INTERVAL_SECONDS,
+            )
+            config["error_timeout"] = new_error_timeout
+            save_config(config)
+            print(t("settings.error_timeout_changed", seconds=new_error_timeout))
+        elif sub_choice == "0":
+            break
+        else:
+            try_again()
+
+
 def edit_recording():
     while True:
         print(t("gui.cli_recording_menu"))
@@ -680,21 +724,7 @@ def edit_recording():
             print(t("settings.threads_changed"))
 
         elif choice2 == "2":
-            print(
-                t(
-                    "settings.current_timeout",
-                    seconds=config.get("timeout", DEFAULT_RESCAN_INTERVAL_SECONDS),
-                )
-            )
-            new_timeout = clamp_int(
-                input(t("settings.prompt_timeout")),
-                DEFAULT_RESCAN_INTERVAL_SECONDS,
-                MIN_RESCAN_INTERVAL_SECONDS,
-                MAX_RESCAN_INTERVAL_SECONDS,
-            )
-            config["timeout"] = new_timeout
-            save_config(config)
-            print(t("settings.timeout_changed"))
+            edit_check_intervals()
 
         elif choice2 == "3":
             current_format = config.get("output_format", DEFAULT_OUTPUT_FORMAT)

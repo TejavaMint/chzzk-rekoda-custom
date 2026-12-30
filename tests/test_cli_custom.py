@@ -516,6 +516,98 @@ class CustomCliTests(unittest.TestCase):
 
         asyncio.run(_check_source_dedup())
 
+    def test_v108_interval_defaults_normalization_and_cli_submenu(self):
+        cfg = normalize_config({})
+        self.assertEqual(cfg["timeout"], 10)
+        self.assertEqual(cfg["error_timeout"], 60)
+        self.assertEqual(cfg["output_format"], "mkv")
+
+        existing = normalize_config({"timeout": 30})
+        self.assertEqual(existing["timeout"], 30)
+        self.assertEqual(existing["error_timeout"], 60)
+
+        clamped_low = normalize_config({"error_timeout": 0})
+        clamped_high = normalize_config({"error_timeout": 99999})
+        self.assertEqual(clamped_low["error_timeout"], 1)
+        self.assertEqual(clamped_high["error_timeout"], 3600)
+
+        # Submenu: 2 (intervals) -> 1 (normal=15) -> 2 (error=120) -> 0 (back) -> 0 (exit)
+        with patch("builtins.input", side_effect=["2", "1", "15", "2", "120", "0", "0"]), patch("builtins.print"):
+            settings.edit_recording()
+        reloaded = self.store.load()
+        self.assertEqual(reloaded["timeout"], 15)
+        self.assertEqual(reloaded["error_timeout"], 120)
+
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            for key in (
+                "settings.check_interval_menu",
+                "settings.current_error_timeout",
+                "settings.prompt_error_timeout",
+                "settings.error_timeout_changed",
+            ):
+                self.assertNotEqual(
+                    i18n.translate(lang, key, normal_seconds=10, error_seconds=60, seconds=60),
+                    key,
+                )
+
+    def test_v108_upload_safe_filenames_and_reserve_part(self):
+        import unicodedata
+
+        try:
+            import chzzk_record as recorder
+        except ModuleNotFoundError:
+            self.skipTest("recorder dependencies not installed in this environment")
+
+        # 1. rclone hazard chars removed (including U+FF0E before fullwidth folding)
+        self.assertEqual(
+            recorder.sanitize_filename_component("a\u240ab\u2409c\u2420d\uff0ee"),
+            "abcde",
+        )
+        # 2. Fullwidth 9 forbidden removed; general fullwidth folded to halfwidth
+        self.assertEqual(
+            recorder.sanitize_filename_component("Ａ１！＼／：＊？＂＜＞｜"),
+            "A1!",
+        )
+        # 3. NFD Korean normalized to NFC
+        nfd = unicodedata.normalize("NFD", "한글제목")
+        self.assertEqual(recorder.sanitize_filename_component(nfd), "한글제목")
+        # 4. Zero-width, BiDi, BOM, C1, non-ASCII spaces cleaned
+        self.assertEqual(
+            recorder.sanitize_filename_component("\ufeff테스트\u200b\u202e\u0085\u3000\u00a0제목"),
+            "테스트 제목",
+        )
+        # 5. ASCII 250-char title respects both 250-char full path and 240B filename
+        fake_dir = Path("C:\\liverecord")
+        ascii_short = recorder.shorten_filename("a" * 250 + ".mkv", output_dir=fake_dir)
+        self.assertLessEqual(len(ascii_short.encode("utf-8")), 240)
+        self.assertLessEqual(len(str(fake_dir)) + 1 + len(ascii_short), 250)
+        # 6. Korean 100-char title truncated <= 240B including .part, clean boundary
+        ko_short = recorder.shorten_filename("가" * 100 + ".mkv.part", output_dir=fake_dir)
+        self.assertLessEqual(len(ko_short.encode("utf-8")), 240)
+        stem_part = ko_short.removesuffix(".mkv.part").rsplit("_", 1)[0]
+        self.assertEqual(stem_part, stem_part.strip(" .-\u200d"))
+        # 7. Compound emoji preserved & reserved names prefixed
+        emoji = "👨\u200d👩\u200d👧\u200d👦"
+        self.assertIn(emoji, recorder.sanitize_filename_component(f"가족 {emoji}"))
+        self.assertEqual(recorder.sanitize_filename_component("CON"), "_CON")
+        self.assertEqual(recorder.sanitize_filename_component("nul"), "_nul")
+        # 8. URL/shell high-risk chars removed
+        self.assertEqual(
+            recorder.sanitize_filename_component("hi#tag 100% `cmd` $10;ok"),
+            "hitag 100 cmd 10ok",
+        )
+        # 9. Leading '.' and '-' guarded
+        self.assertFalse(recorder.shorten_filename(".hidden.mkv").startswith("."))
+        self.assertFalse(recorder.shorten_filename("-flag.mkv").startswith("-"))
+        self.assertFalse(recorder.shorten_segment_template(".-bad", "mkv").startswith((".", "-")))
+        # 10. unique_segment_template defaults to reserve_part=True (no 0-byte .mkv)
+        root = Path(self.tmp.name) / "seg_test"
+        root.mkdir(parents=True, exist_ok=True)
+        _, template = recorder.unique_segment_template(root, "clip", "mkv")
+        first_name = recorder.segment_filename(template, 1)
+        self.assertFalse((root / first_name).exists())
+        self.assertTrue((root / f"{first_name}.part").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

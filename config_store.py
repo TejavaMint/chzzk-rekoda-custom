@@ -49,11 +49,17 @@ script_directory = os.path.dirname(os.path.abspath(__file__))
 
 config_file_path = os.path.join(script_directory, "config.json")
 
-DEFAULT_RESCAN_INTERVAL_SECONDS = 60
+DEFAULT_RESCAN_INTERVAL_SECONDS = 10
 
 MIN_RESCAN_INTERVAL_SECONDS = 1
 
 MAX_RESCAN_INTERVAL_SECONDS = 3600
+
+DEFAULT_ERROR_RESCAN_INTERVAL_SECONDS = 60
+
+MIN_ERROR_RESCAN_INTERVAL_SECONDS = 1
+
+MAX_ERROR_RESCAN_INTERVAL_SECONDS = 3600
 
 DEFAULT_OUTPUT_FORMAT = "mkv"
 
@@ -103,6 +109,7 @@ default_config = {
     "channels": [],
     "delays": {},
     "timeout": DEFAULT_RESCAN_INTERVAL_SECONDS,
+    "error_timeout": DEFAULT_ERROR_RESCAN_INTERVAL_SECONDS,
     "stream_segment_threads": 4,
     "output_format": DEFAULT_OUTPUT_FORMAT,
     "recording_split_mode": DEFAULT_RECORDING_SPLIT_MODE,
@@ -515,6 +522,12 @@ def normalize_config(config, notify=None):
         DEFAULT_RESCAN_INTERVAL_SECONDS,
         MIN_RESCAN_INTERVAL_SECONDS,
         MAX_RESCAN_INTERVAL_SECONDS,
+    )
+    config["error_timeout"] = clamp_int(
+        config.get("error_timeout"),
+        DEFAULT_ERROR_RESCAN_INTERVAL_SECONDS,
+        MIN_ERROR_RESCAN_INTERVAL_SECONDS,
+        MAX_ERROR_RESCAN_INTERVAL_SECONDS,
     )
     config["stream_segment_threads"] = clamp_int(
         config.get("stream_segment_threads"), 4, 1, 16

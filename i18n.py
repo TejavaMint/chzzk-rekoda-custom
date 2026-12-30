@@ -1957,6 +1957,41 @@ for _key, _texts in _CONTINUITY_TEXT.items():
         TRANSLATIONS[_language]["record." + _key] = _text
 
 
+_INTERVAL_TEXT = {
+    "check_interval_menu": (
+        "1. 일반 방송 확인 간격 (현재: {normal_seconds}초)\n2. 에러 상태 확인 간격 (현재: {error_seconds}초)\n0. 뒤로",
+        "1. Normal broadcast check interval (current: {normal_seconds}s)\n2. Error backoff max interval (current: {error_seconds}s)\n0. Back",
+        "1. 常规直播检查间隔（当前：{normal_seconds}秒）\n2. 错误状态检查间隔上限（当前：{error_seconds}秒）\n0. 返回",
+        "1. 一般直播檢查間隔（目前：{normal_seconds}秒）\n2. 錯誤狀態檢查間隔上限（目前：{error_seconds}秒）\n0. 返回",
+        "1. 通常配信の確認間隔 (現在: {normal_seconds}秒)\n2. エラー時の確認間隔上限 (現在: {error_seconds}秒)\n0. 戻る",
+    ),
+    "current_error_timeout": (
+        "현재 에러 상태 최대 재탐색 간격은 {seconds}초입니다. (연속 오류 시 일반 간격에서 시작해 최대 이 값까지 증가)",
+        "Current max error rescan interval is {seconds} seconds (exponential backoff cap).",
+        "当前错误状态最大重新扫描间隔为 {seconds} 秒（连续出错时的指数退避上限）。",
+        "目前錯誤狀態最大重新掃描間隔為 {seconds} 秒（連續出錯時的指數退避上限）。",
+        "現在のエラー時最大再スキャン間隔は {seconds} 秒です（連続エラー時の指数バックオフ上限）。",
+    ),
+    "prompt_error_timeout": (
+        "변경할 에러 상태 최대 간격을 초 단위로 입력하세요 (1~3600, 기본 60): ",
+        "Enter max error rescan interval in seconds (1-3600, default 60): ",
+        "请输入错误状态最大间隔（秒，1~3600，默认 60）：",
+        "請輸入錯誤狀態最大間隔（秒，1~3600，預設 60）：",
+        "エラー時の最大間隔を秒単位で入力してください (1~3600、既定 60): ",
+    ),
+    "error_timeout_changed": (
+        "에러 상태 최대 재탐색 간격이 {seconds}초로 변경되었습니다.",
+        "Max error rescan interval has been changed to {seconds} seconds.",
+        "错误状态最大重新扫描间隔已更改为 {seconds} 秒。",
+        "錯誤狀態最大重新掃描間隔已變更為 {seconds} 秒。",
+        "エラー時の最大再スキャン間隔を {seconds} 秒に変更しました。",
+    ),
+}
+for _key, _texts in _INTERVAL_TEXT.items():
+    for _language, _text in zip(SUPPORTED_LANGUAGES, _texts, strict=True):
+        TRANSLATIONS[_language]["settings." + _key] = _text
+
+
 _CI_TEXT = {
     "description": (
         "GitHub Actions 녹화 테스트 실행기", "GitHub Actions recording test runner",

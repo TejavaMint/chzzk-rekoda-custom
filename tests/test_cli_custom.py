@@ -608,6 +608,116 @@ class CustomCliTests(unittest.TestCase):
         self.assertFalse((root / first_name).exists())
         self.assertTrue((root / f"{first_name}.part").exists())
 
+    def test_v109_user_agent_config_and_i18n(self):
+        self.assertEqual(normalize_config({})["user_agent"], "")
+        custom = normalize_config({"user_agent": "  CustomUA/1.0\r\n "})
+        self.assertEqual(custom["user_agent"], "CustomUA/1.0")
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            for key in (
+                "record.chzzk_auth_cooldown",
+                "record.chzzk_auth_http_cooldown",
+                "record.global_rate_limit_backoff",
+            ):
+                self.assertNotEqual(
+                    i18n.translate(
+                        lang,
+                        key,
+                        channel_name="ch",
+                        reason="adults_only",
+                        minutes=20,
+                        status=401,
+                        seconds=35,
+                    ),
+                    key,
+                )
+
+    def test_v109_cookie_less_polling_headers_429_and_auth_block(self):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock
+
+        try:
+            import chzzk_record as recorder
+            from native_backend import NativeRequestError
+        except ModuleNotFoundError:
+            self.skipTest("recorder dependencies not installed in this environment")
+
+        # 1. Header hygiene
+        pub = recorder.get_public_headers()
+        self.assertNotIn("Cookie", pub)
+        self.assertIn("Windows NT 10.0", pub["User-Agent"])
+        self.assertEqual(pub["Referer"], "https://chzzk.naver.com/")
+        self.assertNotIn("Cookie", recorder.get_auth_headers({"NID_AUT": "", "NID_SES": ""}))
+        cookies = {"NID_AUT": "aut123", "NID_SES": "ses456"}
+        self.assertIn("Cookie", recorder.get_auth_headers(cookies))
+        no_auth_args = recorder.streamlink_http_header_args(cookies, include_auth=False)
+        self.assertFalse(any(a.startswith("Cookie=") for a in no_auth_args))
+        self.assertIn("Referer=https://chzzk.naver.com/", no_auth_args)
+        auth_args = recorder.streamlink_http_header_args(cookies, include_auth=True)
+        self.assertTrue(any(a.startswith("Cookie=") for a in auth_args))
+
+        # 2. P0-1 conditional cookie refetch in get_live_info
+        async def _run_cases():
+            ch = {"id": "e" * 32, "name": "test"}
+            session = Mock()
+            with patch.object(recorder, "logger", Mock()):
+                # Offline CLOSE -> single cookie-less request
+                native = Mock(available=True, live=AsyncMock(return_value={"content": {"status": "CLOSE"}}))
+                status, _ = await recorder.get_live_info(ch, pub, cookies, session, native=native)
+                self.assertEqual(status, "CLOSE")
+                self.assertEqual(native.live.await_count, 1)
+                self.assertNotIn("Cookie", native.live.call_args.args[1])
+
+                # Public OPEN -> single cookie-less request
+                native = Mock(available=True, live=AsyncMock(return_value={
+                    "content": {"status": "OPEN", "adult": False, "membershipBenefitType": "NONE", "livePlaybackJson": "{}"}
+                }))
+                status, _ = await recorder.get_live_info(ch, pub, cookies, session, native=native)
+                self.assertEqual(status, "OPEN")
+                self.assertEqual(native.live.await_count, 1)
+                self.assertNotIn("Cookie", native.live.call_args.args[1])
+
+                # Adult OPEN -> 1st without cookie, 2nd with cookie
+                native = Mock(available=True, live=AsyncMock(side_effect=[
+                    {"content": {"status": "OPEN", "adult": True, "livePlaybackJson": None}},
+                    {"content": {"status": "OPEN", "adult": True, "livePlaybackJson": "{}"}},
+                ]))
+                status, content = await recorder.get_live_info(ch, pub, cookies, session, native=native)
+                self.assertEqual(status, "OPEN")
+                self.assertEqual(content["livePlaybackJson"], "{}")
+                self.assertEqual(native.live.await_count, 2)
+                self.assertNotIn("Cookie", native.live.call_args_list[0].args[1])
+                self.assertIn("Cookie", native.live.call_args_list[1].args[1])
+
+                # 3. HTTP 429 global rate-limit backoff + reset on success
+                recorder._global_rate_limit_until = 0.0
+                recorder._global_rate_limit_streak = 0
+                recorder._global_rate_limit_logged_until = 0.0
+                native_429 = Mock(available=True, live=AsyncMock(side_effect=NativeRequestError("http", 429)))
+                res = await recorder.get_live_info(ch, pub, cookies, session, native=native_429)
+                self.assertEqual(res, ("", {}))
+                first_rem = recorder.global_rate_limit_remaining()
+                self.assertGreater(first_rem, 25.0)
+                await recorder.get_live_info(ch, pub, cookies, session, native=native_429)
+                self.assertEqual(recorder._global_rate_limit_streak, 2)
+                self.assertGreater(recorder.global_rate_limit_remaining(), 55.0)
+                native_ok = Mock(available=True, live=AsyncMock(return_value={"content": {"status": "CLOSE"}}))
+                await recorder.get_live_info(ch, pub, cookies, session, native=native_ok)
+                self.assertEqual(recorder._global_rate_limit_streak, 0)
+                recorder._global_rate_limit_until = 0.0
+                recorder._global_rate_limit_logged_until = 0.0
+
+                # 4. read_log_stream on_stderr_line detects adults only
+                seen = []
+                reader = asyncio.StreamReader()
+                reader.feed_data(b"[plugins.chzzk][error] This stream is for adults only\n")
+                reader.feed_eof()
+                await recorder.read_log_stream(
+                    reader, "streamlink", "ch1", None, "chan", on_stderr_line=seen.append
+                )
+                self.assertEqual(seen, ["[plugins.chzzk][error] This stream is for adults only"])
+
+        asyncio.run(_run_cases())
+
 
 if __name__ == "__main__":
     unittest.main()

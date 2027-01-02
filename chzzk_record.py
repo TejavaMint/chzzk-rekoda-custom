@@ -8,6 +8,7 @@ from logging.handlers import QueueHandler as StdQueueHandler, QueueListener, Rot
 import os
 import platform
 import queue
+import random
 import re
 import shutil
 import signal
@@ -19,7 +20,7 @@ import time
 import unicodedata
 from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 import aiofiles
@@ -112,6 +113,18 @@ MAX_RESCAN_INTERVAL_SECONDS = 3600
 DEFAULT_ERROR_RESCAN_INTERVAL_SECONDS = 60
 MIN_ERROR_RESCAN_INTERVAL_SECONDS = 1
 MAX_ERROR_RESCAN_INTERVAL_SECONDS = 3600
+DEFAULT_CHZZK_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+CHZZK_REFERER = "https://chzzk.naver.com/"
+CHZZK_AUTH_COOLDOWN_SECONDS = 1200
+GLOBAL_RATE_LIMIT_BASE_SECONDS = 30
+GLOBAL_RATE_LIMIT_MAX_SECONDS = 120
+GLOBAL_RATE_LIMIT_JITTER_SECONDS = 15.0
+_global_rate_limit_until: float = 0.0
+_global_rate_limit_streak: int = 0
+_global_rate_limit_logged_until: float = 0.0
 DEFAULT_OUTPUT_FORMAT = "mkv"
 SUPPORTED_OUTPUT_FORMATS = {"ts", "mkv", "webm"}
 DEFAULT_RECORDING_SPLIT_MINUTES = 0
@@ -1163,6 +1176,7 @@ async def pipe_stream_to_stdin(
 async def read_log_stream(
     stream: Optional[asyncio.StreamReader], process_name: str, channel_id: str,
     continuity: Optional[RecordingContinuity] = None, channel_name: str = "",
+    on_stderr_line: Optional[Callable[[str], None]] = None,
 ) -> None:
     if stream is None:
         return
@@ -1221,6 +1235,8 @@ async def read_log_stream(
                 line_str,
             )
             logger.info(f"{process_name} stderr [{channel_id}]: {line_str}")
+            if on_stderr_line is not None:
+                on_stderr_line(line_str)
         else:
             logger.debug(f"{process_name} stderr [{channel_id}]: {line_str}")
 
@@ -1403,28 +1419,90 @@ def has_auth_cookies(cookies: Dict[str, str]) -> bool:
     )
 
 
-def get_auth_headers(cookies: Dict[str, str]) -> Dict[str, str]:
+def get_chzzk_user_agent(config: Optional[Dict[str, Any]] = None) -> str:
+    source = config if isinstance(config, dict) else load_config_sync()
+    ua = CONTROL_CHARS_REMOVER.sub("", str(source.get("user_agent") or "")).strip()
+    return ua or DEFAULT_CHZZK_USER_AGENT
+
+
+def chzzk_cookie_signature(cookies: Dict[str, str]) -> str:
+    nid_aut = sanitize_cookie_value(cookies.get("NID_AUT", ""))
+    nid_ses = sanitize_cookie_value(cookies.get("NID_SES", ""))
+    return hashlib.sha256(f"{nid_aut}|{nid_ses}".encode("utf-8")).hexdigest()
+
+
+def live_info_requires_auth(content: Dict[str, Any]) -> bool:
+    if not isinstance(content, dict):
+        return False
+    return bool(
+        content.get("adult")
+        or content.get("membershipBenefitType") == "MEMBER_ONLY"
+        or content.get("livePlaybackJson") is None
+    )
+
+
+def register_global_rate_limit() -> float:
+    global _global_rate_limit_until, _global_rate_limit_streak, _global_rate_limit_logged_until
+    _global_rate_limit_streak += 1
+    base = min(
+        GLOBAL_RATE_LIMIT_MAX_SECONDS,
+        GLOBAL_RATE_LIMIT_BASE_SECONDS * (2 ** min(_global_rate_limit_streak - 1, 3)),
+    )
+    delay = base + random.uniform(0.0, GLOBAL_RATE_LIMIT_JITTER_SECONDS)
+    until = time.monotonic() + delay
+    if until > _global_rate_limit_logged_until:
+        logger.warning(tr("record.global_rate_limit_backoff", seconds=round(delay)))
+        _global_rate_limit_logged_until = until
+    _global_rate_limit_until = max(_global_rate_limit_until, until)
+    return delay
+
+
+def clear_global_rate_limit_streak() -> None:
+    global _global_rate_limit_streak
+    _global_rate_limit_streak = 0
+
+
+def global_rate_limit_remaining() -> float:
+    return max(0.0, _global_rate_limit_until - time.monotonic())
+
+
+def get_public_headers(user_agent: Optional[str] = None) -> Dict[str, str]:
     return {
-        "User-Agent": "Mozilla/5.0 (X11; Unix x86_64)",
-        "Cookie": cookie_header_from(cookies),
+        "User-Agent": user_agent or get_chzzk_user_agent(),
         "Origin": "https://chzzk.naver.com",
         "DNT": "1",
         "Sec-GPC": "1",
         "Connection": "keep-alive",
-        "Referer": "",
+        "Referer": CHZZK_REFERER,
     }
 
 
-def streamlink_http_header_args(cookies: Dict[str, str]) -> List[str]:
-    headers = [f"Cookie={cookie_header_from(cookies)}"]
+def get_auth_headers(
+    cookies: Dict[str, str], user_agent: Optional[str] = None
+) -> Dict[str, str]:
+    headers = get_public_headers(user_agent=user_agent)
+    if has_auth_cookies(cookies):
+        headers["Cookie"] = cookie_header_from(cookies)
+    return headers
+
+
+def streamlink_http_header_args(
+    cookies: Dict[str, str],
+    *,
+    include_auth: bool = True,
+    user_agent: Optional[str] = None,
+) -> List[str]:
+    headers: List[str] = []
+    if include_auth and has_auth_cookies(cookies):
+        headers.append(f"Cookie={cookie_header_from(cookies)}")
     headers.extend(
         [
-            "User-Agent=Mozilla/5.0 (X11; Unix x86_64)",
+            f"User-Agent={user_agent or get_chzzk_user_agent()}",
             "Origin=https://chzzk.naver.com",
             "DNT=1",
             "Sec-GPC=1",
             "Connection=keep-alive",
-            "Referer=",
+            f"Referer={CHZZK_REFERER}",
         ]
     )
 
@@ -1476,19 +1554,26 @@ async def get_live_info(
     native: Optional[NativeLiveClient] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     logger.debug(f"Fetching live info for channel: {channel.get('name', 'Unknown')}")
-    try:
-        data = None
+
+    async def _fetch(req_headers: Dict[str, str]) -> Any:
+        result_data = None
         if native is not None:
             was_available = native.available
-            data = await native.live(str(channel["id"]), headers)
+            result_data = await native.live(str(channel["id"]), req_headers)
             if was_available and not native.available:
                 logger.warning(tr("record.native_fallback"))
-        if data is None:
+        if result_data is None:
             async with session.get(
-                LIVE_DETAIL_API.format(channel_id=channel["id"]), headers=headers
+                LIVE_DETAIL_API.format(channel_id=channel["id"]), headers=req_headers
             ) as response:
                 response.raise_for_status()
-                data = await response.json()
+                result_data = await response.json()
+        return result_data
+
+    used_cookie = "Cookie" in headers
+    try:
+        data = await _fetch(headers)
+        clear_global_rate_limit_streak()
         logger.debug(
             f"Successfully fetched live info for channel: {channel.get('name', 'Unknown')}"
         )
@@ -1497,6 +1582,26 @@ async def get_live_info(
         if not isinstance(content, dict):
             _live_info_error_state.pop(str(channel.get("id", "")), None)
             return "CLOSE", {}
+
+        # P0-1: Only attach Naver cookies once when an OPEN broadcast actually
+        # requires authentication (adult / member-only / missing playback).
+        if (
+            content.get("status") == "OPEN"
+            and live_info_requires_auth(content)
+            and has_auth_cookies(cookies)
+            and not used_cookie
+        ):
+            auth_headers = get_auth_headers(
+                cookies, user_agent=headers.get("User-Agent")
+            )
+            used_cookie = True
+            data = await _fetch(auth_headers)
+            clear_global_rate_limit_streak()
+            content = data.get("content") if isinstance(data, dict) else None
+            if not isinstance(content, dict):
+                _live_info_error_state.pop(str(channel.get("id", "")), None)
+                return "CLOSE", {}
+
         _live_info_error_state.pop(str(channel.get("id", "")), None)
         status = content.get("status", "")
         is_member_only = content.get("membershipBenefitType") == "MEMBER_ONLY"
@@ -1526,6 +1631,8 @@ async def get_live_info(
             return status, {}
         return status, content
     except NativeRequestError as error:
+        if error.status == 429:
+            register_global_rate_limit()
         reason = (f"HTTP {error.status}" if error.status is not None
                   else tr("record.native_request_error"))
         _log_live_info_error(
@@ -1537,12 +1644,19 @@ async def get_live_info(
                 error=reason,
             ),
         )
+        if used_cookie and error.status in (401, 403):
+            return "AUTH_ERROR", {"status": error.status}
     except aiohttp.ClientError as e:
+        http_status = getattr(e, "status", None)
+        if http_status == 429:
+            register_global_rate_limit()
         _log_live_info_error(
             channel,
-            f"http:{type(e).__name__}:{getattr(e, 'status', '')}",
+            f"http:{type(e).__name__}:{http_status or ''}",
             tr("record.http_live_info_error", channel_name=channel.get("name", tr("common.unknown")), error=e),
         )
+        if used_cookie and http_status in (401, 403):
+            return "AUTH_ERROR", {"status": http_status}
     except Exception as e:
         _log_live_info_error(
             channel,
@@ -1611,13 +1725,15 @@ def save_original_title(media_path: Path, title: str) -> None:
     raise FileExistsError(stem)
 
 
-async def discover_stream_qualities(stream_url, cookies, ffmpeg_path):
+async def discover_stream_qualities(
+    stream_url, cookies, ffmpeg_path, *, include_auth: bool = True, user_agent: Optional[str] = None
+):
     """Read Streamlink's actual quality names without exposing stream URLs."""
     process = await create_isolated_subprocess_exec(
         console_python(), "-m", "streamlink", "--json", stream_url,
         "--plugin-dirs", str(PLUGIN_DIR_PATH),
         "--ffmpeg-ffmpeg", str(ffmpeg_path),
-        *streamlink_http_header_args(cookies),
+        *streamlink_http_header_args(cookies, include_auth=include_auth, user_agent=user_agent),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         env=streamlink_subprocess_env(),
@@ -1640,7 +1756,9 @@ async def discover_stream_qualities(stream_url, cookies, ffmpeg_path):
         await terminate_process(process, "quality lookup")
 
 
-async def prepare_recording_quality(stream_url, cookies, ffmpeg_path, settings):
+async def prepare_recording_quality(
+    stream_url, cookies, ffmpeg_path, settings, *, include_auth: bool = True, user_agent: Optional[str] = None
+):
     """Resolve a quality plan, or stop and reap the lookup on shutdown."""
     if shutdown_event.is_set():
         return None
@@ -1648,7 +1766,9 @@ async def prepare_recording_quality(stream_url, cookies, ffmpeg_path, settings):
         return quality_plan(settings, [])
 
     lookup = asyncio.create_task(
-        discover_stream_qualities(stream_url, cookies, ffmpeg_path)
+        discover_stream_qualities(
+            stream_url, cookies, ffmpeg_path, include_auth=include_auth, user_agent=user_agent
+        )
     )
     stopped = asyncio.create_task(shutdown_event.wait())
     try:
@@ -2759,6 +2879,24 @@ async def record_stream(
     last_tc_live_id = None
     rejected_auth_signature: Optional[Tuple[str, str, str]] = None
     force_password_retry = False
+    chzzk_auth_cooldown: Optional[Tuple[Any, str, float]] = None
+    consecutive_auth_http_errors = 0
+
+    async def _wait_chzzk_cooldown(initial_cookie_sig: str, until_mono: float) -> bool:
+        while not shutdown_event.is_set():
+            remaining = until_mono - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait_for(
+                    shutdown_event.wait(), timeout=min(5.0, remaining)
+                )
+                return False
+            except asyncio.TimeoutError:
+                pass
+            if chzzk_cookie_signature(await get_session_cookies()) != initial_cookie_sig:
+                return True
+        return False
 
     try:
         while not shutdown_event.is_set():
@@ -2772,6 +2910,8 @@ async def record_stream(
                 try:
                     tc_cookies: Dict[str, str] = {}
                     cookies: Dict[str, str] = {}
+                    user_agent = DEFAULT_CHZZK_USER_AGENT
+                    chzzk_needs_auth = False
                     plan: Optional[Dict[str, Any]] = None
                     auth_sig: Optional[Tuple[str, str, str]] = None
                     consecutive_live_info_errors = 0
@@ -2919,14 +3059,58 @@ async def record_stream(
                                 runtime_hevc_failures.clear()
                                 runtime_h264_failures.clear()
                         else:
+                            rl_remaining = global_rate_limit_remaining()
+                            if rl_remaining > 0:
+                                try:
+                                    await asyncio.wait_for(
+                                        shutdown_event.wait(),
+                                        timeout=min(
+                                            rl_remaining,
+                                            GLOBAL_RATE_LIMIT_MAX_SECONDS
+                                            + GLOBAL_RATE_LIMIT_JITTER_SECONDS,
+                                        ),
+                                    )
+                                except asyncio.TimeoutError:
+                                    pass
+                                continue
                             cookies = await get_session_cookies()
-                            headers = get_auth_headers(cookies)
+                            user_agent = get_chzzk_user_agent(raw_config)
+                            if chzzk_auth_cooldown is not None:
+                                _, cd_sig, cd_until = chzzk_auth_cooldown
+                                cur_sig = chzzk_cookie_signature(cookies)
+                                if cur_sig == cd_sig and time.monotonic() < cd_until:
+                                    await _wait_chzzk_cooldown(cd_sig, cd_until)
+                                    chzzk_auth_cooldown = None
+                                    continue
+                                chzzk_auth_cooldown = None
+                            headers = get_public_headers(user_agent=user_agent)
                             status, live_info = await live_info_reader(
                                 channel, headers, cookies, session
                             )
                             if shutdown_event.is_set():
                                 break
+                            if status == "AUTH_ERROR":
+                                consecutive_auth_http_errors += 1
+                                if consecutive_auth_http_errors >= 2:
+                                    err_status = live_info.get("status", 401)
+                                    logger.warning(
+                                        tr(
+                                            "record.chzzk_auth_http_cooldown",
+                                            channel_name=channel_name,
+                                            status=err_status,
+                                            minutes=CHZZK_AUTH_COOLDOWN_SECONDS // 60,
+                                        )
+                                    )
+                                    await _wait_chzzk_cooldown(
+                                        chzzk_cookie_signature(cookies),
+                                        time.monotonic() + CHZZK_AUTH_COOLDOWN_SECONDS,
+                                    )
+                                    consecutive_auth_http_errors = 0
+                                    continue
+                                status = ""
                             if status == "OPEN":
+                                consecutive_auth_http_errors = 0
+                                chzzk_needs_auth = live_info_requires_auth(live_info)
                                 # Keep the rendition and resume cursor stable during recovery.
                                 if (current is not None
                                         and live_info.get("liveId") != continuity.live_id):
@@ -2959,7 +3143,12 @@ async def record_stream(
                                     )
                                 try:
                                     plan = await prepare_recording_quality(
-                                        stream_url, cookies, ffmpeg_path, quality_settings
+                                        stream_url,
+                                        cookies,
+                                        ffmpeg_path,
+                                        quality_settings,
+                                        include_auth=chzzk_needs_auth,
+                                        user_agent=user_agent,
                                     )
                                 except (ValueError, OSError, TimeoutError):
                                     if shutdown_event.is_set():
@@ -2981,6 +3170,8 @@ async def record_stream(
                                         return
                                     break
                             if status == "CLOSE":
+                                chzzk_auth_cooldown = None
+                                consecutive_auth_http_errors = 0
                                 if media_buffer_directory is not None:
                                     try:
                                         await asyncio.to_thread(cleanup_buffer_directory, media_buffer_directory)
@@ -3252,7 +3443,11 @@ async def record_stream(
                                 str(PLUGIN_DIR_PATH),
                                 "--stream-segment-threads",
                                 str(min(10, stream_segment_threads)),
-                                *streamlink_http_header_args(cookies),
+                                *streamlink_http_header_args(
+                                    cookies,
+                                    include_auth=chzzk_needs_auth,
+                                    user_agent=user_agent,
+                                ),
                                 "--ffmpeg-ffmpeg",
                                 str(ffmpeg_path),
                                 "--ffmpeg-copyts",
@@ -3270,6 +3465,21 @@ async def record_stream(
                         if stream_process.stdout is None:
                             raise RuntimeError("streamlink stdout pipe was not created")
 
+                        chzzk_auth_block_reason: Optional[str] = None
+
+                        def _on_streamlink_stderr(line: str) -> None:
+                            nonlocal chzzk_auth_block_reason
+                            if platform_name != PLATFORM_CHZZK:
+                                return
+                            lowered = line.lower()
+                            if "this stream is for adults only" in lowered:
+                                chzzk_auth_block_reason = "adults_only"
+                            elif (
+                                "requires a naver plus membership" in lowered
+                                or "can be recorded with a naver plus membership" in lowered
+                            ):
+                                chzzk_auth_block_reason = "member_only"
+
                         stream_stderr_task = active_attempt.create_task(
                             read_log_stream(
                                 stream_process.stderr,
@@ -3277,6 +3487,7 @@ async def record_stream(
                                 progress_key,
                                 continuity if platform_name == PLATFORM_CHZZK else None,
                                 channel_name,
+                                on_stderr_line=_on_streamlink_stderr,
                             )
                         )
 
@@ -3969,6 +4180,27 @@ async def record_stream(
                             logger.warning(
                                 tr("record.streamlink_failed", channel_name=channel_name)
                             )
+                        if (
+                            platform_name == PLATFORM_CHZZK
+                            and chzzk_auth_block_reason is not None
+                            and not recording_started
+                            and not shutdown_event.is_set()
+                        ):
+                            chzzk_auth_cooldown = (
+                                live_info.get("liveId"),
+                                chzzk_cookie_signature(cookies),
+                                time.monotonic() + CHZZK_AUTH_COOLDOWN_SECONDS,
+                            )
+                            streamlink_retry_delay = None
+                            consecutive_streamlink_failures = 0
+                            logger.warning(
+                                tr(
+                                    "record.chzzk_auth_cooldown",
+                                    channel_name=channel_name,
+                                    reason=chzzk_auth_block_reason,
+                                    minutes=CHZZK_AUTH_COOLDOWN_SECONDS // 60,
+                                )
+                            )
                         if recording_started:
                             logger.info(tr("record.recording_stopped", channel_name=channel_name))
                             recording_started = False
@@ -4077,6 +4309,8 @@ async def record_stream(
                             except asyncio.TimeoutError:
                                 pass
                         continue
+                    if chzzk_auth_cooldown is not None and not shutdown_event.is_set():
+                        continue
                     if streamlink_retry_delay is not None:
                         logger.info(
                             tr(
@@ -4143,7 +4377,7 @@ async def record_stream(
 async def manage_recording_tasks(resolver=None):
     active_tasks: Dict[str, asyncio.Task] = {}
     cookies = await get_session_cookies()
-    headers = get_auth_headers(cookies)
+    headers = get_public_headers()
     ffmpeg_path = await setup_paths()
 
     if not ffmpeg_path or not ffmpeg_path.exists():

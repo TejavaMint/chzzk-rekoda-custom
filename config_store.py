@@ -136,6 +136,7 @@ default_config = {
     "log_level": DEFAULT_LOG_LEVEL,
     "prefer_standard_hls": False,
     "no_tui": False,
+    "user_agent": "",
     "cookies": {"NID_SES": "", "NID_AUT": ""},
     "twitcasting_cookies": {"tc_id": "", "tc_ss": ""},
     "dns_settings": {
@@ -537,6 +538,9 @@ def normalize_config(config, notify=None):
     config["log_level"] = normalize_log_level(config.get("log_level"))
     config["prefer_standard_hls"] = config.get("prefer_standard_hls") is True
     config["no_tui"] = config.get("no_tui") is True
+    config["user_agent"] = CONTROL_CHARS.sub(
+        "", str(config.get("user_agent") or "")
+    ).strip()
     legacy_split_hours = config.pop("recording_split_hours", None)
     split_minutes = config.get("recording_split_minutes")
     if legacy_split_hours is not None and split_minutes in (

@@ -82,7 +82,7 @@ class NativeWatchTests(unittest.TestCase):
 
             async def live(self, _channel, headers):
                 self.calls += 1
-                self_outer.assertEqual(headers['Cookie'], 'NID_AUT=; NID_SES=')
+                self_outer.assertNotIn('Cookie', headers)
                 if self.calls == 1:
                     raise NativeRequestError('http', 429)
                 queried.set()

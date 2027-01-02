@@ -32,6 +32,13 @@ class NativeRecordingTests(unittest.IsolatedAsyncioTestCase):
         self.logger_patch = unittest.mock.patch.object(recorder, "logger", Mock())
         self.logger_patch.start()
         self.addCleanup(self.logger_patch.stop)
+        self.addCleanup(self._reset_rate_limit)
+
+    @staticmethod
+    def _reset_rate_limit():
+        recorder._global_rate_limit_until = 0.0
+        recorder._global_rate_limit_streak = 0
+        recorder._global_rate_limit_logged_until = 0.0
 
     def make_session(self, data=None):
         session = Mock()

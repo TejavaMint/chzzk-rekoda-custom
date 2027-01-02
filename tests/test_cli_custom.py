@@ -689,22 +689,25 @@ class CustomCliTests(unittest.TestCase):
                 self.assertIn("Cookie", native.live.call_args_list[1].args[1])
 
                 # 3. HTTP 429 global rate-limit backoff + reset on success
-                recorder._global_rate_limit_until = 0.0
-                recorder._global_rate_limit_streak = 0
-                recorder._global_rate_limit_logged_until = 0.0
-                native_429 = Mock(available=True, live=AsyncMock(side_effect=NativeRequestError("http", 429)))
-                res = await recorder.get_live_info(ch, pub, cookies, session, native=native_429)
-                self.assertEqual(res, ("", {}))
-                first_rem = recorder.global_rate_limit_remaining()
-                self.assertGreater(first_rem, 25.0)
-                await recorder.get_live_info(ch, pub, cookies, session, native=native_429)
-                self.assertEqual(recorder._global_rate_limit_streak, 2)
-                self.assertGreater(recorder.global_rate_limit_remaining(), 55.0)
-                native_ok = Mock(available=True, live=AsyncMock(return_value={"content": {"status": "CLOSE"}}))
-                await recorder.get_live_info(ch, pub, cookies, session, native=native_ok)
-                self.assertEqual(recorder._global_rate_limit_streak, 0)
-                recorder._global_rate_limit_until = 0.0
-                recorder._global_rate_limit_logged_until = 0.0
+                try:
+                    recorder._global_rate_limit_until = 0.0
+                    recorder._global_rate_limit_streak = 0
+                    recorder._global_rate_limit_logged_until = 0.0
+                    native_429 = Mock(available=True, live=AsyncMock(side_effect=NativeRequestError("http", 429)))
+                    res = await recorder.get_live_info(ch, pub, cookies, session, native=native_429)
+                    self.assertEqual(res, ("", {}))
+                    first_rem = recorder.global_rate_limit_remaining()
+                    self.assertGreater(first_rem, 25.0)
+                    await recorder.get_live_info(ch, pub, cookies, session, native=native_429)
+                    self.assertEqual(recorder._global_rate_limit_streak, 2)
+                    self.assertGreater(recorder.global_rate_limit_remaining(), 55.0)
+                    native_ok = Mock(available=True, live=AsyncMock(return_value={"content": {"status": "CLOSE"}}))
+                    await recorder.get_live_info(ch, pub, cookies, session, native=native_ok)
+                    self.assertEqual(recorder._global_rate_limit_streak, 0)
+                finally:
+                    recorder._global_rate_limit_until = 0.0
+                    recorder._global_rate_limit_streak = 0
+                    recorder._global_rate_limit_logged_until = 0.0
 
                 # 4. read_log_stream on_stderr_line detects adults only
                 seen = []
